@@ -2111,12 +2111,14 @@ def test_workbench_single_box_llm_fix_reuses_review_config_and_undo(
         assert tab._doc.boxes[0].label == "monster"
         assert tab._doc.boxes[0].x1 == 100.0
 
-        # 2) 重新选中框 0，触发 AI 判定误检删除并验证 Ctrl+Z 撤回
+        # 2) 重新选中框 0，触发 AI 判定误检删除并验证不自动选中下一个框及 Ctrl+Z 撤回
         tab.canvas.select_box(0, emit_signal=True)
         tab._on_llm_fix_box_clicked()
         _wait_llm_fix()
         assert len(tab._doc.boxes) == 1
         assert tab._doc.boxes[0].label == "loot"
+        assert tab.canvas.selected_index() == -1
+        assert tab.shape_list.selectedItems() == []
         tab._undo()
         assert len(tab._doc.boxes) == 2
         assert tab._doc.boxes[0].label == "monster"
@@ -3430,8 +3432,15 @@ def test_workbench_box_hide_lock_class_visibility_and_solo(
         tab._toggle_box_locked(2)  # 锁定 item (#2)
         tab._toggle_box_locked(0)  # 解锁 hero (#0)
         tab.canvas.select_box(0, emit_signal=True)
-        tab._delete_selected_box()  # 删除 #0 后原 #2 移位到 #1，锁定状态跟着同步到 #1
+        tab._delete_selected_box()  # 删除 #0 后不自动选中下一个框，原 #2 移位到 #1，锁定状态跟着同步到 #1
         qt_app.processEvents()
+        assert len(tab._doc.boxes) == 2
+        assert tab.canvas.selected_index() == -1
+        assert tab.canvas.selected_indices() == []
+        assert tab.shape_list.selectedItems() == []
+        assert tab.del_box_btn.isEnabled() is False
+        # 连按一次删除不会误删下一个框
+        tab._delete_selected_box()
         assert len(tab._doc.boxes) == 2
         assert tab._doc.boxes[1].label == "item"
         assert tab.canvas.is_box_locked(1) is True

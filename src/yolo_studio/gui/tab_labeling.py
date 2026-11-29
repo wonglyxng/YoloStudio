@@ -4639,8 +4639,8 @@ class LabelingStudioTab(QWidget):
             self._apply_boxes_change(selected_idx=solo_next_target)
             self.canvas.ensure_box_visible(solo_next_target)
         else:
-            next_sel = min(to_delete[0], len(self._doc.boxes) - 1) if len(to_delete) == 1 else -1
-            self._apply_boxes_change(selected_idx=next_sel)
+            # 删除后清空选中态，避免连按 Del 误删下一个框或误触方向键/数字键改到其他框
+            self._apply_boxes_change(selected_idx=-1)
         if len(to_delete) > 1 or skipped_locked:
             extra = f"（已跳过 {skipped_locked} 个锁定框）" if skipped_locked else ""
             msg = f"已批量删除 {len(to_delete)} 个目标框{extra}（Ctrl+Z 可撤回）"
@@ -5322,9 +5322,19 @@ class LabelingStudioTab(QWidget):
 
         if action == "delete":
             self._push_undo_snapshot()
+            old_count = len(self._doc.boxes)
             self._doc.boxes.pop(box_idx)
-            next_sel = min(box_idx, len(self._doc.boxes) - 1)
-            self._apply_boxes_change(selected_idx=next_sel)
+            old_to_new = {
+                old_i: (old_i if old_i < box_idx else old_i - 1)
+                for old_i in range(old_count)
+                if old_i != box_idx
+            }
+            self._remap_hidden_boxes(old_to_new)
+            self._locked_box_indices = {
+                old_to_new[i] for i in self._locked_box_indices if i in old_to_new
+            }
+            # AI 删框后清空选中态，不自动选中下一个框
+            self._apply_boxes_change(selected_idx=-1)
             msg = f"AI 判定误检已删除{reason_suffix}（Ctrl+Z 可撤回）"
             self.save_state_label.setText(msg)
             self.canvas.show_hud_message(msg, color="#cf222e", duration_ms=2600)
