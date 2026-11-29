@@ -5,7 +5,7 @@
     - **AI 大模型**：配置模型接口、内置预设、Base URL、模型名称、思考/推理级别防呆联动、
       API Key 与环境变量检测状态以及一键连通性测试；
     - **本地视觉模型**：配置全局共享的 SAM 2.1 默认权重、SAM 3 权重路径与默认 GPU 加速偏好；
-    - **通用设置**：配置标注工作台默认行为（自动保存、显示标签、标签位置/字号、保持视野、十字准星颜色/线型/虚线长度/描边）、记住上次目录与恢复默认。
+    - **通用设置**：配置标注工作台默认行为（自动保存、显示标签、标签位置/字号、画完框自动返回编辑模式、保持视野、十字准星颜色/线型/虚线长度/描边）、记住上次目录与恢复默认。
 
 运行环境与协作边界：
     运行于 PyQt6 主线程，编辑期间仅操作临时控件副本；点击「应用」或「确定」时才原子写回
@@ -431,6 +431,14 @@ class SettingsDialog(QDialog):
         label_style_row.addWidget(self.wb_label_font_size_spin)
         label_style_row.addStretch(1)
         wb_form.addRow("标签样式:", label_style_row)
+        self.wb_exit_draw_after_box_chk = QCheckBox(
+            "画完一个框后自动返回编辑模式（取消勾选可连续画框）"
+        )
+        self.wb_exit_draw_after_box_chk.setToolTip(
+            "开启时画框模式 (R/W) 每完成一个矩形框即自动切回编辑模式，适合复核补漏防误画；"
+            "纯手动密集连标时可取消勾选以保持连续画框"
+        )
+        wb_form.addRow("画框行为:", self.wb_exit_draw_after_box_chk)
         wb_form.addRow("连续帧视野:", self.wb_keep_view_chk)
 
         crosshair_box = QVBoxLayout()
@@ -581,6 +589,7 @@ class SettingsDialog(QDialog):
             )
             self.wb_label_position_combo.setCurrentIndex(max(0, label_pos_idx))
             self.wb_label_font_size_spin.setValue(clamp_label_font_size(prefs.workbench_label_font_size))
+            self.wb_exit_draw_after_box_chk.setChecked(bool(prefs.workbench_exit_draw_after_box))
             self.wb_keep_view_chk.setChecked(prefs.workbench_keep_view)
             color_idx = self.wb_crosshair_color_combo.findData(
                 normalize_crosshair_color_key(prefs.workbench_crosshair_color)
@@ -629,6 +638,7 @@ class SettingsDialog(QDialog):
             workbench_show_labels=self.wb_show_labels_chk.isChecked(),
             workbench_label_font_size=clamp_label_font_size(self.wb_label_font_size_spin.value()),
             workbench_label_position=normalize_label_position(self.wb_label_position_combo.currentData()),
+            workbench_exit_draw_after_box=self.wb_exit_draw_after_box_chk.isChecked(),
             workbench_keep_view=self.wb_keep_view_chk.isChecked(),
             workbench_crosshair_color=normalize_crosshair_color_key(
                 self.wb_crosshair_color_combo.currentData()

@@ -112,6 +112,8 @@ class AppPreferences:
     # 目标框标签字号（pt，范围 6~14，默认 8 参考 X-AnyLabeling）与位置（inside 框内 / outside 框外上方）
     workbench_label_font_size: int = DEFAULT_LABEL_FONT_SIZE
     workbench_label_position: str = DEFAULT_LABEL_POSITION
+    # 画框模式 (R/W) 每完成一个矩形框后是否自动切回编辑模式（默认开启防误画；密集手标时可关闭以连续画框）
+    workbench_exit_draw_after_box: bool = True
     workbench_keep_view: bool = False
     # 十字准星颜色配置键，取值见 `annotation_canvas.CROSSHAIR_COLOR_PRESETS`，未知值回退白色
     workbench_crosshair_color: str = DEFAULT_CROSSHAIR_COLOR
@@ -311,6 +313,7 @@ class AppSettingsStore(QObject):
         updated.workbench_crosshair_dash = normalize_crosshair_dash_key(updated.workbench_crosshair_dash)
         updated.workbench_label_font_size = clamp_label_font_size(updated.workbench_label_font_size)
         updated.workbench_label_position = normalize_label_position(updated.workbench_label_position)
+        updated.workbench_exit_draw_after_box = bool(updated.workbench_exit_draw_after_box)
         updated.workbench_box_fill_opacity, updated.workbench_box_stroke_opacity = clamp_box_opacity(
             updated.workbench_box_fill_opacity,
             updated.workbench_box_stroke_opacity,
@@ -335,6 +338,7 @@ class AppSettingsStore(QObject):
             or old.workbench_show_labels != updated.workbench_show_labels
             or old.workbench_label_font_size != updated.workbench_label_font_size
             or old.workbench_label_position != updated.workbench_label_position
+            or old.workbench_exit_draw_after_box != updated.workbench_exit_draw_after_box
             or old.workbench_keep_view != updated.workbench_keep_view
             or old.workbench_crosshair_color != updated.workbench_crosshair_color
             or old.workbench_crosshair_dashed != updated.workbench_crosshair_dashed
@@ -403,6 +407,7 @@ class AppSettingsStore(QObject):
             "workbench_show_labels": bool(p.workbench_show_labels),
             "workbench_label_font_size": clamp_label_font_size(p.workbench_label_font_size),
             "workbench_label_position": normalize_label_position(p.workbench_label_position),
+            "workbench_exit_draw_after_box": bool(p.workbench_exit_draw_after_box),
             "workbench_keep_view": bool(p.workbench_keep_view),
             "workbench_crosshair_color": normalize_crosshair_color_key(p.workbench_crosshair_color),
             "workbench_crosshair_dashed": bool(p.workbench_crosshair_dashed),
@@ -477,6 +482,8 @@ class AppSettingsStore(QObject):
                 prefs.workbench_label_font_size = clamp_label_font_size(state["workbench_label_font_size"])
             if "workbench_label_position" in state:
                 prefs.workbench_label_position = normalize_label_position(state["workbench_label_position"])
+            if "workbench_exit_draw_after_box" in state:
+                prefs.workbench_exit_draw_after_box = bool(state["workbench_exit_draw_after_box"])
             if "workbench_keep_view" in state:
                 prefs.workbench_keep_view = bool(state["workbench_keep_view"])
             if "workbench_crosshair_color" in state:

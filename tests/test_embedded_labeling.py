@@ -4543,3 +4543,88 @@ def test_canvas_label_style_defaults_inside_placement_and_settings_persistence(
     finally:
         assert win2.labeling_tab.prepare_for_close() is True
         win2.close()
+
+
+def test_draw_box_auto_return_to_edit_mode_and_continuous_setting(
+    qt_app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证画框完成后默认自动返回编辑模式、取消选类弹窗时不退出画框、及设置切换连续画框与持久化。"""
+    from yolo_studio.gui.annotation_canvas import AnnotationCanvasView
+    from yolo_studio.gui.class_picker_dialog import ClassPickerDialog
+    from yolo_studio.gui.settings_dialog import PAGE_GENERAL, SettingsDialog
+
+    frames_dir = tmp_path / "draw_exit_frames"
+    _write_sample_frame(frames_dir / "f0.jpg", size=(320, 240))
+
+    win = _make_window(tmp_path)
+    try:
+        tab = win.labeling_tab
+        assert win.settings_store.preferences.workbench_exit_draw_after_box is True
+        assert tab._exit_draw_after_box is True
+        assert tab.open_directory(frames_dir) is True
+        tab._set_active_class("monster")
+        qt_app.processEvents()
+
+        # 1) 默认开启：画框模式下完成画框后，新框不选中且自动切回编辑模式
+        tab.canvas.set_mode(AnnotationCanvasView.MODE_DRAW)
+        assert tab.canvas.drawing() is True
+        tab.canvas.box_drawn.emit(30.0, 40.0, 120.0, 130.0)
+        qt_app.processEvents()
+        assert tab._doc is not None and len(tab._doc.boxes) == 1
+        assert tab.canvas.selected_index() == -1
+        assert tab.canvas.editing() is True
+        assert tab.edit_mode_btn.isChecked() is True
+        assert tab.draw_mode_btn.isChecked() is False
+
+        # 2) 开启画后搜类但在类别选择弹窗点取消：未落框，仍保持画框模式
+        class _CancelPicker:
+            def __init__(self, *_args, **_kwargs) -> None:
+                pass
+
+            def exec(self) -> int:
+                return int(ClassPickerDialog.DialogCode.Rejected)
+
+        tab.prompt_label_after_draw_chk.setChecked(True)
+        monkeypatch.setattr("yolo_studio.gui.tab_labeling.ClassPickerDialog", _CancelPicker)
+        tab.canvas.set_mode(AnnotationCanvasView.MODE_DRAW)
+        tab.canvas.box_drawn.emit(140.0, 40.0, 210.0, 110.0)
+        qt_app.processEvents()
+        assert len(tab._doc.boxes) == 1
+        assert tab.canvas.drawing() is True
+        tab.prompt_label_after_draw_chk.setChecked(False)
+
+        # 3) 在设置弹窗取消勾选「画完一个框后自动返回编辑模式」：画完框后保持画框模式可连续画框
+        dlg = SettingsDialog(win.settings_store, tmp_path, initial_page=PAGE_GENERAL, parent=win)
+        try:
+            assert dlg.wb_exit_draw_after_box_chk.isChecked() is True
+            dlg.wb_exit_draw_after_box_chk.setChecked(False)
+            dlg.apply_changes()
+        finally:
+            dlg.close()
+        qt_app.processEvents()
+
+        assert win.settings_store.preferences.workbench_exit_draw_after_box is False
+        assert tab._exit_draw_after_box is False
+
+        tab.canvas.set_mode(AnnotationCanvasView.MODE_DRAW)
+        tab.canvas.box_drawn.emit(150.0, 50.0, 230.0, 140.0)
+        qt_app.processEvents()
+        assert len(tab._doc.boxes) == 2
+        assert tab.canvas.selected_index() == -1
+        assert tab.canvas.drawing() is True
+
+        win.settings_store.save(win.settings, force=True)
+        win.settings.sync()
+    finally:
+        win.labeling_tab._dirty = False
+        assert win.labeling_tab.prepare_for_close() is True
+        win.close()
+
+    # 4) 重建窗口后连续画框设置自动恢复
+    win2 = _make_window(tmp_path)
+    try:
+        assert win2.settings_store.preferences.workbench_exit_draw_after_box is False
+        assert win2.labeling_tab._exit_draw_after_box is False
+    finally:
+        assert win2.labeling_tab.prepare_for_close() is True
+        win2.close()

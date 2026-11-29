@@ -1463,8 +1463,9 @@ class LabelingStudioTab(QWidget):
         center_lay.addWidget(self.audit_banner)
 
         self.canvas = AnnotationCanvasView()
-        # 启动即按全局设置应用准星样式、标签样式与透明度，后续变更由 `general_changed` 信号同步
+        # 启动即按全局设置应用准星样式、标签样式、画框行为与透明度，后续变更由 `general_changed` 信号同步
         _init_prefs = self.settings_store.preferences
+        self._exit_draw_after_box: bool = bool(_init_prefs.workbench_exit_draw_after_box)
         self.canvas.set_label_font_size(_init_prefs.workbench_label_font_size)
         self.canvas.set_label_position(_init_prefs.workbench_label_position)
         self.canvas.set_crosshair_color(_init_prefs.workbench_crosshair_color)
@@ -2488,11 +2489,12 @@ class LabelingStudioTab(QWidget):
         self._review_guidance_provider = provider
 
     def apply_general_preferences(self, prefs: AppPreferences) -> None:
-        """将全局通用设置中的工作台默认偏好应用到工具栏复选框、标签样式、准星样式、透明度与画后搜类开关。"""
+        """将全局通用设置中的工作台默认偏好应用到工具栏复选框、标签样式、画框行为、准星样式、透明度与画后搜类开关。"""
         self.auto_save_chk.setChecked(bool(prefs.workbench_auto_save))
         self.show_labels_chk.setChecked(bool(prefs.workbench_show_labels))
         self.canvas.set_label_font_size(prefs.workbench_label_font_size)
         self.canvas.set_label_position(prefs.workbench_label_position)
+        self._exit_draw_after_box = bool(prefs.workbench_exit_draw_after_box)
         self.keep_view_chk.setChecked(bool(prefs.workbench_keep_view))
         self.canvas.set_crosshair_color(prefs.workbench_crosshair_color)
         self.canvas.set_crosshair_style(
@@ -4438,6 +4440,9 @@ class LabelingStudioTab(QWidget):
         self._doc.boxes.append(new_box)
         # 画框完成后不自动选中新框，方便连续画框或按 1~9 切换下一框类别而不会误改刚画好的框
         self._apply_boxes_change(selected_idx=-1)
+        # 若开启「画完一个框后自动返回编辑模式」，完成画框后立即切回编辑态防止复核补漏时误画
+        if self._exit_draw_after_box and self.canvas.drawing():
+            self.canvas.set_mode(AnnotationCanvasView.MODE_EDIT)
 
     def _on_canvas_box_geometry_committed(
         self, idx: int, x1: float, y1: float, x2: float, y2: float
