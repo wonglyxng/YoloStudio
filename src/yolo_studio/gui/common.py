@@ -303,11 +303,14 @@ class PathPickerRow(QWidget):
         mode: str = "dir",
         file_filter: str = "All Files (*.*)",
         default_path: str = "",
+        browse_dir: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.mode = mode
         self.file_filter = file_filter
+        # 输入框为空时点击「浏览...」的起始目录（不预填到输入框正文）
+        self.browse_dir = browse_dir
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -344,7 +347,8 @@ class PathPickerRow(QWidget):
         self.textChanged.emit(value)
 
     def _on_browse(self) -> None:
-        start_dir = self.text() or str(Path.cwd())
+        fallback_dir = self.browse_dir if (self.browse_dir and Path(self.browse_dir).exists()) else str(Path.cwd())
+        start_dir = self.text() or fallback_dir
         if self.mode == "dir":
             chosen = QFileDialog.getExistingDirectory(self, "选择文件夹", start_dir)
         else:

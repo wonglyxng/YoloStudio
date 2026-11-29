@@ -4042,3 +4042,41 @@ def test_workbench_custom_class_colors_add_change_rename_and_persist(
     finally:
         win2.close()
         set_custom_label_colors({})
+
+
+def test_label_audit_dialog_avoids_dir_prefill_and_discovers_latest_best_pt(
+    qt_app: QApplication, tmp_path: Path
+) -> None:
+    """验证模型反查弹窗在无训练权重时不误填 runs 目录，并在存在 best.pt 时自动选中最新权重。"""
+    import os
+    from yolo_studio.gui.label_audit_dialog import LabelAuditDialog
+
+    img = tmp_path / "f0.jpg"
+    _write_sample_frame(img, (200, 150))
+
+    # 1) 尚无任何训练权重：输入框保持留空（不把 runs 目录塞进去），浏览起始目录指向工作区/runs
+    (tmp_path / "runs").mkdir(parents=True, exist_ok=True)
+    dlg_empty = LabelAuditDialog([img], tmp_path, default_weights="")
+    try:
+        assert dlg_empty.weights_picker.text() == ""
+        assert dlg_empty.weights_picker.browse_dir == str((tmp_path / "runs").resolve())
+        assert "未发现已训练权重" in dlg_empty.summary_label.text()
+    finally:
+        dlg_empty.close()
+
+    # 2) runs 下存在多个训练权重：自动挑选最新修改时间的 best.pt
+    old_pt = tmp_path / "runs" / "exp1" / "weights" / "best.pt"
+    new_pt = tmp_path / "runs" / "exp2" / "weights" / "best.pt"
+    old_pt.parent.mkdir(parents=True, exist_ok=True)
+    new_pt.parent.mkdir(parents=True, exist_ok=True)
+    old_pt.write_bytes(b"old-weights")
+    new_pt.write_bytes(b"new-weights")
+    os.utime(old_pt, (1_700_000_000, 1_700_000_000))
+    os.utime(new_pt, (1_700_001_000, 1_700_001_000))
+
+    dlg_found = LabelAuditDialog([img], tmp_path, default_weights="")
+    try:
+        assert Path(dlg_found.weights_picker.text()) == new_pt.resolve()
+        assert "已自动载入最近训练权重" in dlg_found.summary_label.text()
+    finally:
+        dlg_found.close()

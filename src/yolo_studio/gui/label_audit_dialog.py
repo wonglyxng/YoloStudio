@@ -85,6 +85,26 @@ class _LabelAuditWorker(QThread):
             self.failed.emit(f"模型反查执行失败：{exc}")
 
 
+def _discover_latest_trained_weights(workspace_root: Path) -> Path | None:
+    """自动发现 `runs/` 目录下最近修改的非空 `weights/best.pt`（无则回退 `last.pt`）。"""
+    runs_dir = workspace_root / "runs"
+    if not runs_dir.is_dir():
+        return None
+    for pattern in ("**/weights/best.pt", "**/weights/last.pt"):
+        candidates: list[tuple[float, Path]] = []
+        for p in runs_dir.glob(pattern):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if p.is_file() and st.st_size > 0:
+                candidates.append((st.st_mtime, p.resolve()))
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            return candidates[0][1]
+    return None
+
+
 class LabelAuditDialog(QDialog):
     """模型反查脏标注 / 漏标配置与进度弹窗。
 
@@ -136,14 +156,24 @@ class LabelAuditDialog(QDialog):
         form = QFormLayout()
         configure_form_layout(form, vertical_spacing=8)
 
+        runs_dir = (self.workspace_root / "runs").resolve()
+        initial_weight = ""
+        auto_discovered = False
+        if default_weights and Path(default_weights).is_file():
+            initial_weight = str(Path(default_weights).resolve())
+        else:
+            latest = _discover_latest_trained_weights(self.workspace_root)
+            if latest is not None:
+                initial_weight = str(latest)
+                auto_discovered = True
+
         self.weights_picker = PathPickerRow(
-            placeholder="选择已训练的 best.pt 权重（训练完成后自动同步）",
+            placeholder="请点击「浏览...」选择已训练的 best.pt（尚未训练时可先使用「体检」）",
             mode="file",
             file_filter="PyTorch 权重 (*.pt);;所有文件 (*.*)",
-            default_path=default_weights or str((self.workspace_root / "runs").resolve()),
+            default_path=initial_weight,
+            browse_dir=str(runs_dir if runs_dir.is_dir() else self.workspace_root.resolve()),
         )
-        if default_weights and Path(default_weights).is_file():
-            self.weights_picker.setText(default_weights)
         form.addRow("反查模型 (.pt):", self.weights_picker)
 
         self.only_annotated_chk = QCheckBox("仅检查已有 .json 标注的图片（推荐，聚焦脏标注与漏标）")
@@ -198,7 +228,12 @@ class LabelAuditDialog(QDialog):
         self.progress_bar.setFormat("%v / %m")
         root.addWidget(self.progress_bar)
 
-        self.summary_label = QLabel("就绪：选择权重后点击「开始扫描反查」。")
+        if initial_weight:
+            prefix = "已自动载入最近训练权重" if auto_discovered else "已载入权重"
+            init_status = f"{prefix}：{Path(initial_weight).name}，点击「开始扫描反查」即可运行。"
+        else:
+            init_status = "未发现已训练权重：请先点击「浏览...」选择 best.pt（尚无模型时可先使用工作台「体检」）。"
+        self.summary_label = QLabel(init_status)
         self.summary_label.setWordWrap(True)
         self.summary_label.setStyleSheet("color: #24292f; font-size: 12px;")
         root.addWidget(self.summary_label)
@@ -259,7 +294,8 @@ class LabelAuditDialog(QDialog):
             QMessageBox.warning(
                 self,
                 "请选择模型权重",
-                "请先选择有效的已训练 YOLO `.pt` 权重文件（如 runs/.../weights/best.pt）。",
+                "请先点击「浏览...」选择有效的已训练 YOLO 权重文件（如 runs/.../weights/best.pt）。\n\n"
+                "如果尚未训练过模型，请先完成第一轮训练，或先使用工作台的「体检」功能检查标注质量。",
             )
             return
 
