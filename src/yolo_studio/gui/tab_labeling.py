@@ -888,8 +888,15 @@ class LabelingStudioTab(QWidget):
         self._pending_new_class_color: tuple[int, int, int] | None = None
         set_custom_label_colors(self.settings_store.preferences.workbench_class_colors)
         # 视图态按类别隐藏（跨图保持，切换目录或点「全显」清空）与当前图单框隐藏/锁定索引（切图重置）
+        # `_hidden_box_order` / `_hidden_classes_order` 记录隐藏先后顺序（末尾为最近隐藏，供 U 倒序逐个恢复）
         self._hidden_classes: set[str] = set()
+        self._hidden_classes_order: list[str] = []
         self._hidden_box_indices: set[int] = set()
+        self._hidden_box_order: list[int] = []
+        # 顺序隐藏游标与逐框单显（Solo 巡检）状态（均仅作用于当前图，切图自动重置）
+        self._last_seq_hide_idx: int | None = None
+        self._solo_inspect_index: int | None = None
+        self._solo_pre_hidden_order: list[int] | None = None
         self._locked_box_indices: set[int] = set()
         self._syncing_lists: bool = False
         self._suppress_watch_until: float = 0.0
@@ -1210,7 +1217,7 @@ class LabelingStudioTab(QWidget):
         self.img_info_label = _CompactFooterLabel("分辨率: -", min_width=0)
         self.cursor_info_label = _CompactFooterLabel("坐标: -", min_width=0)
         self.hint_info_label = _ElidedStatusLabel(
-            "滚轮缩放 · 拖空白/右键/空格平移 · X准星 · B增亮 · Shift+V复用上帧 · ?快捷键",
+            "滚轮缩放 · 拖空白/右键/空格平移 · V/U顺隐顺显 · [/]单显 · Shift+V复用上帧 · ?快捷键",
             min_width=0,
         )
         self.hint_info_label.setStyleSheet("border: none; color: #8c959f; font-size: 11px;")
@@ -1433,13 +1440,6 @@ class LabelingStudioTab(QWidget):
         obj_hdr.setSpacing(4)
         self.obj_title_label = QLabel("当前图目标框 (0)")
         self.obj_title_label.setStyleSheet("font-weight: 600; color: #24292f;")
-        self.show_all_boxes_btn = QPushButton("全显")
-        self.show_all_boxes_btn.setToolTip("恢复显示当前图所有被隐藏的单框与类别")
-        self.show_all_boxes_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.show_all_boxes_btn.setStyleSheet(
-            "padding: 2px 6px; font-size: 11px; color: #0969da; border-color: #54aeff; background: #ddf4ff;"
-        )
-        self.show_all_boxes_btn.setVisible(False)
         self.copy_prev_boxes_btn = QPushButton("←上帧")
         self.copy_prev_boxes_btn.setToolTip(
             "一键复制上一张图片中的全部目标框到当前图（自动跳过已重合框，Ctrl+Z 可撤回；快捷键 Shift+V）"
@@ -1458,11 +1458,75 @@ class LabelingStudioTab(QWidget):
         self.clear_boxes_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
         obj_hdr.addWidget(self.obj_title_label)
         obj_hdr.addStretch(1)
-        obj_hdr.addWidget(self.show_all_boxes_btn)
         obj_hdr.addWidget(self.copy_prev_boxes_btn)
         obj_hdr.addWidget(self.track_forward_btn)
         obj_hdr.addWidget(self.clear_boxes_btn)
         obj_lay.addLayout(obj_hdr)
+
+        # 紧凑显隐控制条：顺序隐藏 / 倒序显示 / 一键全隐全显 / 逐框单显（Solo 巡检）
+        self.box_vis_bar = QFrame()
+        self.box_vis_bar.setObjectName("boxVisBar")
+        self.box_vis_bar.setStyleSheet(
+            "QFrame#boxVisBar { background-color: #f6f8fa; border: 1px solid #d8dee4; border-radius: 4px; }"
+            "QFrame#boxVisBar QPushButton { padding: 2px 3px; font-size: 11px; min-height: 19px; min-width: 0px; }"
+            "QFrame#boxVisBar QPushButton[accent='blue'] { color: #0969da; border-color: #54aeff; background-color: #ddf4ff; font-weight: 600; }"
+            "QFrame#boxVisBar QPushButton#soloInspectBtn:checked { background-color: #fff8c5; border-color: #bf8700; color: #7d4e00; font-weight: 600; }"
+            "QFrame#boxVisBar QPushButton#soloStepBtn { padding: 2px 0px; }"
+        )
+        vis_lay = QHBoxLayout(self.box_vis_bar)
+        vis_lay.setContentsMargins(3, 2, 3, 2)
+        vis_lay.setSpacing(2)
+
+        self.seq_hide_box_btn = QPushButton("隐(V)")
+        self.seq_hide_box_btn.setToolTip(
+            "顺序隐藏目标框：有选中可见框时隐藏选中框，否则按顺序隐藏下一个可见框（快捷键 V）"
+        )
+        self.seq_show_box_btn = QPushButton("显(U)")
+        self.seq_show_box_btn.setToolTip(
+            "顺序显示目标框：按最近隐藏倒序逐个恢复显示，每次显示 1 个（快捷键 U）"
+        )
+        self.hide_all_boxes_btn = QPushButton("全隐")
+        self.hide_all_boxes_btn.setToolTip(
+            "一键隐藏当前图全部可见目标框（快捷键 Ctrl+H 切换全隐/全显）"
+        )
+        self.show_all_boxes_btn = QPushButton("全显")
+        self.show_all_boxes_btn.setToolTip(
+            "恢复显示当前图所有被隐藏的单框与类别（快捷键 Ctrl+H）"
+        )
+        self.solo_inspect_btn = QPushButton("单显")
+        self.solo_inspect_btn.setObjectName("soloInspectBtn")
+        self.solo_inspect_btn.setCheckable(True)
+        self.solo_inspect_btn.setToolTip(
+            "逐框单显（Solo 巡检）：一次只显示 1 个框，按 [ / ] 或左右箭头顺序切换，再点或按 Esc 退出"
+        )
+        self.solo_prev_btn = QPushButton("◀")
+        self.solo_prev_btn.setObjectName("soloStepBtn")
+        self.solo_prev_btn.setFixedWidth(18)
+        self.solo_prev_btn.setToolTip("逐框单显巡检：切换到上一个目标框（快捷键 [）")
+        self.solo_next_btn = QPushButton("▶")
+        self.solo_next_btn.setObjectName("soloStepBtn")
+        self.solo_next_btn.setFixedWidth(18)
+        self.solo_next_btn.setToolTip("逐框单显巡检：切换到下一个目标框（快捷键 ]）")
+        for btn in (
+            self.seq_hide_box_btn,
+            self.seq_show_box_btn,
+            self.hide_all_boxes_btn,
+            self.show_all_boxes_btn,
+            self.solo_inspect_btn,
+            self.solo_prev_btn,
+            self.solo_next_btn,
+        ):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        vis_lay.addWidget(self.seq_hide_box_btn, 1)
+        vis_lay.addWidget(self.seq_show_box_btn, 1)
+        vis_lay.addSpacing(2)
+        vis_lay.addWidget(self.hide_all_boxes_btn, 1)
+        vis_lay.addWidget(self.show_all_boxes_btn, 1)
+        vis_lay.addSpacing(2)
+        vis_lay.addWidget(self.solo_inspect_btn, 1)
+        vis_lay.addWidget(self.solo_prev_btn)
+        vis_lay.addWidget(self.solo_next_btn)
+        obj_lay.addWidget(self.box_vis_bar)
 
         # 按需显示的 AI 预标注置信度阈值过滤条（仅当前图存在带 score 的框或阈值 > 0 时显示）
         self.conf_filter_bar = QFrame()
@@ -1537,7 +1601,9 @@ class LabelingStudioTab(QWidget):
         box_vis_ops.setSpacing(4)
         self.toggle_hide_box_btn = QPushButton("隐藏(V)")
         self.toggle_hide_box_btn.setCheckable(True)
-        self.toggle_hide_box_btn.setToolTip("临时隐藏/显示当前选中框（仅影响视图，不影响标注保存；快捷键 V）")
+        self.toggle_hide_box_btn.setToolTip(
+            "隐藏或恢复显示当前选中框（仅影响视图，不影响保存；按 V 顺序隐藏，按 U 倒序恢复）"
+        )
         self.toggle_lock_box_btn = QPushButton("锁定(K)")
         self.toggle_lock_box_btn.setCheckable(True)
         self.toggle_lock_box_btn.setToolTip("锁定/解锁当前选中框（锁定后禁止误拖、改类或误删；快捷键 K）")
@@ -1716,7 +1782,13 @@ class LabelingStudioTab(QWidget):
         self.focus_box_btn.clicked.connect(self._focus_selected_box)
         self.toggle_hide_box_btn.clicked.connect(self._toggle_selected_box_hidden)
         self.toggle_lock_box_btn.clicked.connect(self._toggle_selected_box_locked)
+        self.seq_hide_box_btn.clicked.connect(self._sequential_hide_box)
+        self.seq_show_box_btn.clicked.connect(self._sequential_show_box)
+        self.hide_all_boxes_btn.clicked.connect(self._hide_all_boxes)
         self.show_all_boxes_btn.clicked.connect(self._show_all_boxes_and_classes)
+        self.solo_inspect_btn.clicked.connect(self._toggle_solo_inspect)
+        self.solo_prev_btn.clicked.connect(lambda: self._step_solo_inspect(-1))
+        self.solo_next_btn.clicked.connect(lambda: self._step_solo_inspect(1))
         self.box_sam_inline_btn.clicked.connect(self._on_sam_refine_clicked)
         self.box_llm_fix_inline_btn.clicked.connect(self._on_llm_fix_box_clicked)
         self.copy_prev_boxes_btn.clicked.connect(self._copy_boxes_from_previous_image)
@@ -1773,6 +1845,7 @@ class LabelingStudioTab(QWidget):
 
         self.shape_list.currentRowChanged.connect(self._on_shape_row_changed)
         self.shape_list.itemSelectionChanged.connect(self._on_shape_selection_changed)
+        self.shape_list.itemChanged.connect(self._on_shape_item_changed)
         self.shape_list.itemDoubleClicked.connect(self._on_shape_double_clicked)
         self.shape_list.customContextMenuRequested.connect(self._on_shape_list_context_menu)
 
@@ -1872,6 +1945,13 @@ class LabelingStudioTab(QWidget):
             ):
                 self._select_all_visible_boxes()
                 return True
+            if (
+                key == Qt.Key.Key_H
+                and bool(mods & Qt.KeyboardModifier.ControlModifier)
+                and not (mods & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier | Qt.KeyboardModifier.ShiftModifier))
+            ):
+                self._toggle_hide_show_all_boxes()
+                return True
             if key == Qt.Key.Key_Space and not has_cmd:
                 if not event.isAutoRepeat():
                     self.canvas.set_space_pressed(True)
@@ -1881,6 +1961,9 @@ class LabelingStudioTab(QWidget):
                     return True
                 if not self.canvas.editing():
                     self.canvas.set_mode(AnnotationCanvasView.MODE_EDIT)
+                    return True
+                if self._solo_inspect_index is not None:
+                    self._exit_solo_inspect(restore_previous=True)
                     return True
                 if self.canvas.selected_index() >= 0:
                     self.canvas.select_box(-1, emit_signal=True)
@@ -1992,8 +2075,23 @@ class LabelingStudioTab(QWidget):
             self._copy_boxes_from_previous_image()
             return True
         if key == Qt.Key.Key_V and not (mods & Qt.KeyboardModifier.ShiftModifier):
-            if self._doc is not None and self.canvas.selected_index() >= 0:
-                self._toggle_selected_box_hidden()
+            if self._doc is not None:
+                self._sequential_hide_box()
+                return True
+            return False
+        if key == Qt.Key.Key_U and not (mods & Qt.KeyboardModifier.ShiftModifier):
+            if self._doc is not None:
+                self._sequential_show_box()
+                return True
+            return False
+        if key == Qt.Key.Key_BracketLeft and not (mods & Qt.KeyboardModifier.ShiftModifier):
+            if self._doc is not None:
+                self._step_solo_inspect(-1)
+                return True
+            return False
+        if key == Qt.Key.Key_BracketRight and not (mods & Qt.KeyboardModifier.ShiftModifier):
+            if self._doc is not None:
+                self._step_solo_inspect(1)
                 return True
             return False
         if key == Qt.Key.Key_K and not (mods & Qt.KeyboardModifier.ShiftModifier):
@@ -2251,9 +2349,10 @@ class LabelingStudioTab(QWidget):
         if self._current_dir != target_dir:
             self._pixmap_cache.clear()
             self._hidden_classes.clear()
+            self._hidden_classes_order.clear()
             self.canvas.set_hidden_classes(set())
             self.clear_audit_result(refresh_list=False)
-        self._hidden_box_indices.clear()
+        self._reset_box_visibility_state()
         self._locked_box_indices.clear()
         self._doc = None
         self._dirty = False
@@ -2267,7 +2366,7 @@ class LabelingStudioTab(QWidget):
         self._pending_sam_refine_request = None
         self._undo_stack.clear()
         self._redo_stack.clear()
-        self._hidden_box_indices.clear()
+        self._reset_box_visibility_state()
         self._locked_box_indices.clear()
 
         images = scan_labeling_directory(target_dir, recursive=True)
@@ -2708,7 +2807,7 @@ class LabelingStudioTab(QWidget):
         self._pending_sam_refine_request = None
         self._undo_stack.clear()
         self._redo_stack.clear()
-        self._hidden_box_indices.clear()
+        self._reset_box_visibility_state()
         self._locked_box_indices.clear()
 
         # 把当前图片新出现的类别纳入右侧清单
@@ -3125,6 +3224,7 @@ class LabelingStudioTab(QWidget):
         self.llm_fix_btn.setText("AI精修中" if llm_busy else "AI修框(G)")
         self.box_llm_fix_inline_btn.setEnabled(has_sel and not is_multi and not sel_locked and not llm_busy)
         self.box_llm_fix_inline_btn.setText("AI精修中" if llm_busy else "AI精修(G)")
+        self._refresh_box_visibility_controls()
 
     # ------------------------------------------------------------------
     # 类别管理
@@ -3537,12 +3637,18 @@ class LabelingStudioTab(QWidget):
 
         if is_merge:
             self._classes.remove(old_name)
-            self._hidden_classes.discard(old_name)
+            self._remove_hidden_class(old_name)
         else:
             self._classes[self._classes.index(old_name)] = clean
             if old_name in self._hidden_classes:
                 self._hidden_classes.discard(old_name)
                 self._hidden_classes.add(clean)
+                renamed_order: list[str] = []
+                for c in self._hidden_classes_order:
+                    mapped = clean if c == old_name else c
+                    if mapped not in renamed_order:
+                        renamed_order.append(mapped)
+                self._hidden_classes_order = renamed_order
         # 同步迁移或清理自定义类别颜色
         cur_colors = dict(self.settings_store.preferences.workbench_class_colors)
         if old_name in cur_colors:
@@ -3651,7 +3757,7 @@ class LabelingStudioTab(QWidget):
             return
         self._dirty = True
         box_count = len(self._doc.boxes)
-        self._hidden_box_indices = {i for i in self._hidden_box_indices if 0 <= i < box_count}
+        self._prune_hidden_boxes(box_count)
         self._locked_box_indices = {i for i in self._locked_box_indices if 0 <= i < box_count}
         self.canvas.set_boxes(
             self._doc.boxes,
@@ -3661,6 +3767,11 @@ class LabelingStudioTab(QWidget):
         self.canvas.set_hidden_classes(self._hidden_classes)
         self.canvas.set_hidden_box_indices(self._hidden_box_indices)
         self.canvas.set_locked_box_indices(self._locked_box_indices)
+        if self._solo_inspect_index is not None:
+            visible_now = [i for i in range(box_count) if self.canvas.is_box_visible(i)]
+            if self._solo_inspect_index >= box_count or visible_now != [self._solo_inspect_index]:
+                self._solo_inspect_index = None
+                self._solo_pre_hidden_order = None
         self._refresh_class_counts()
         self._refresh_shape_list(
             selected_idx=self.canvas.selected_index(),
@@ -3695,14 +3806,21 @@ class LabelingStudioTab(QWidget):
         self._apply_boxes_change(selected_idx=-1)
 
     def _cycle_selected_box(self, *, reverse: bool = False) -> None:
-        """按 Tab / Shift+Tab 在当前图可见目标框间循环切换选中并确保新选中框处于可视区。"""
+        """按 Tab / Shift+Tab 在当前图可见目标框间循环切换选中；单显巡检中直接步进下一个/上一个单显框。"""
         if self._doc is None or not self._doc.boxes:
+            return
+        if self._solo_inspect_index is not None:
+            self._step_solo_inspect(-1 if reverse else 1)
             return
         visible_indices = [
             i for i in range(len(self._doc.boxes)) if self.canvas.is_box_visible(i)
         ]
         if not visible_indices:
-            self.canvas.show_hud_message("当前图目标框均已隐藏，点击「全显」可恢复", color="#57606a", duration_ms=1400)
+            self.canvas.show_hud_message(
+                "当前图目标框均已隐藏，按 U 顺序显示或 Ctrl+H 全部显示",
+                color="#57606a",
+                duration_ms=1400,
+            )
             return
         cur = self.canvas.selected_index()
         if cur in visible_indices:
@@ -4204,24 +4322,46 @@ class LabelingStudioTab(QWidget):
             self._warn_locked_box(sel_indices[0])
             return
         self._push_undo_snapshot()
+        was_solo_idx = self._solo_inspect_index
         del_set = set(to_delete)
         kept_boxes: list[RectAnnotation] = []
-        new_hidden: set[int] = set()
+        old_to_new: dict[int, int] = {}
         new_locked: set[int] = set()
         for old_i, box in enumerate(self._doc.boxes):
             if old_i in del_set:
                 continue
             new_i = len(kept_boxes)
             kept_boxes.append(box)
-            if old_i in self._hidden_box_indices:
-                new_hidden.add(new_i)
+            old_to_new[old_i] = new_i
             if old_i in self._locked_box_indices:
                 new_locked.add(new_i)
         self._doc.boxes = kept_boxes
-        self._hidden_box_indices = new_hidden
+        self._remap_hidden_boxes(old_to_new)
         self._locked_box_indices = new_locked
-        next_sel = min(to_delete[0], len(self._doc.boxes) - 1) if len(to_delete) == 1 else -1
-        self._apply_boxes_change(selected_idx=next_sel)
+        # 若在逐框单显巡检中删掉了当前独显框，自动把巡检续接到下一个剩余候选框
+        solo_next_target: int | None = None
+        if was_solo_idx is not None:
+            if was_solo_idx in old_to_new:
+                self._solo_inspect_index = old_to_new[was_solo_idx]
+            else:
+                self._solo_inspect_index = None
+                if kept_boxes:
+                    candidates = self._solo_candidate_indices()
+                    if candidates:
+                        # 尽量定位到紧跟被删框之后的候选框，否则回绕首个候选
+                        after_pos = sum(1 for k in range(was_solo_idx) if k in old_to_new)
+                        solo_next_target = next((c for c in candidates if c >= after_pos), candidates[0])
+                    else:
+                        self._solo_pre_hidden_order = None
+                else:
+                    self._solo_pre_hidden_order = None
+        if solo_next_target is not None:
+            self._apply_solo_target_state(solo_next_target)
+            self._apply_boxes_change(selected_idx=solo_next_target)
+            self.canvas.ensure_box_visible(solo_next_target)
+        else:
+            next_sel = min(to_delete[0], len(self._doc.boxes) - 1) if len(to_delete) == 1 else -1
+            self._apply_boxes_change(selected_idx=next_sel)
         if len(to_delete) > 1 or skipped_locked:
             extra = f"（已跳过 {skipped_locked} 个锁定框）" if skipped_locked else ""
             msg = f"已批量删除 {len(to_delete)} 个目标框{extra}（Ctrl+Z 可撤回）"
@@ -4241,19 +4381,23 @@ class LabelingStudioTab(QWidget):
         self._push_undo_snapshot()
         if locked_indices:
             kept_boxes = [self._doc.boxes[i] for i in locked_indices]
-            kept_hidden = {
-                new_i for new_i, old_i in enumerate(locked_indices) if old_i in self._hidden_box_indices
-            }
+            old_to_new = {old_i: new_i for new_i, old_i in enumerate(locked_indices)}
             self._doc.boxes = kept_boxes
             self._locked_box_indices = set(range(len(kept_boxes)))
-            self._hidden_box_indices = kept_hidden
+            self._remap_hidden_boxes(old_to_new)
+            if self._solo_inspect_index is not None:
+                if self._solo_inspect_index in old_to_new:
+                    self._solo_inspect_index = old_to_new[self._solo_inspect_index]
+                else:
+                    self._solo_inspect_index = None
+                    self._solo_pre_hidden_order = None
             self._apply_boxes_change(selected_idx=-1)
             msg = f"已清空未锁定框，保留 {len(kept_boxes)} 个已锁定框（Ctrl+Z 可撤回）"
             self.save_state_label.setText(msg)
             self.canvas.show_hud_message(msg, color="#bf8700", duration_ms=1700)
         else:
             self._doc.boxes.clear()
-            self._hidden_box_indices.clear()
+            self._reset_box_visibility_state()
             self._locked_box_indices.clear()
             self._apply_boxes_change(selected_idx=-1)
 
@@ -4966,7 +5110,10 @@ class LabelingStudioTab(QWidget):
         selected_idx: int = -1,
         *,
         selected_indices: list[int] | set[int] | None = None,
+        scroll_to_idx: int | None = None,
     ) -> None:
+        vbar = self.shape_list.verticalScrollBar()
+        prev_scroll = vbar.value() if vbar is not None else 0
         self._syncing_lists = True
         try:
             self.shape_list.clear()
@@ -4975,15 +5122,19 @@ class LabelingStudioTab(QWidget):
             hidden_cnt = sum(1 for i in range(len(boxes)) if not self.canvas.is_box_visible(i))
             locked_cnt = sum(1 for i in range(len(boxes)) if self._is_box_locked(i))
             suffix_parts: list[str] = []
-            if hidden_cnt > 0:
+            if self._solo_inspect_index is not None:
+                candidates = self._solo_candidate_indices()
+                if self._solo_inspect_index in candidates:
+                    pos = candidates.index(self._solo_inspect_index) + 1
+                    suffix_parts.append(f"单显{pos}/{len(candidates)}")
+                else:
+                    suffix_parts.append("单显")
+            elif hidden_cnt > 0:
                 suffix_parts.append(f"隐{hidden_cnt}")
             if locked_cnt > 0:
                 suffix_parts.append(f"锁{locked_cnt}")
             extra_title = f" · {'/'.join(suffix_parts)}" if suffix_parts else ""
             self.obj_title_label.setText(f"当前图目标框 ({len(boxes)}{extra_title})")
-            self.show_all_boxes_btn.setVisible(
-                bool(self._hidden_box_indices) or bool(self._hidden_classes)
-            )
             for idx, b in enumerate(boxes):
                 score_part = f" · {b.score:.2f}" if b.score is not None else ""
                 size_part = f" [{int(round(b.width))}×{int(round(b.height))}]"
@@ -5003,6 +5154,11 @@ class LabelingStudioTab(QWidget):
                 tag = f"{prefix_state}#{idx + 1} {b.label}{score_part}{size_part}"
                 rgb = (175, 184, 193) if is_hidden else label_color_rgb(b.label)
                 item = QListWidgetItem(_make_color_icon(rgb), tag)
+                # 每行附带直接勾选框：打勾=可见，取消勾选=单框隐藏并压入顺序栈
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(
+                    Qt.CheckState.Unchecked if is_hidden else Qt.CheckState.Checked
+                )
                 if is_hidden:
                     item.setForeground(QColor("#8c959f"))
                 elif is_locked:
@@ -5023,9 +5179,16 @@ class LabelingStudioTab(QWidget):
                     it = self.shape_list.item(row_i)
                     if it is not None:
                         it.setSelected(True)
+            if scroll_to_idx is not None and 0 <= scroll_to_idx < self.shape_list.count():
+                target_item = self.shape_list.item(scroll_to_idx)
+                if target_item is not None:
+                    self.shape_list.scrollToItem(target_item)
+            elif vbar is not None:
+                vbar.setValue(min(prev_scroll, vbar.maximum()))
         finally:
             self._syncing_lists = False
         self._refresh_box_detail(selected_idx)
+        self._refresh_box_visibility_controls()
 
     def _refresh_box_detail(self, idx: int) -> None:
         sel_indices = self.canvas.selected_indices()
@@ -5056,7 +5219,7 @@ class LabelingStudioTab(QWidget):
             self.toggle_lock_box_btn.blockSignals(True)
             try:
                 self.toggle_hide_box_btn.setChecked(all_hidden)
-                self.toggle_hide_box_btn.setText("取消隐藏(V)" if all_hidden else "批量隐藏(V)")
+                self.toggle_hide_box_btn.setText("批量恢复显示" if all_hidden else "批量隐藏(V)")
                 self.toggle_lock_box_btn.setChecked(all_locked)
                 self.toggle_lock_box_btn.setText("批量解锁(K)" if all_locked else "批量锁定(K)")
             finally:
@@ -5107,7 +5270,7 @@ class LabelingStudioTab(QWidget):
         self.toggle_lock_box_btn.blockSignals(True)
         try:
             self.toggle_hide_box_btn.setChecked(is_hidden or cls_hidden)
-            self.toggle_hide_box_btn.setText("取消隐藏(V)" if (is_hidden or cls_hidden) else "隐藏(V)")
+            self.toggle_hide_box_btn.setText("恢复显示" if (is_hidden or cls_hidden) else "隐藏(V)")
             self.toggle_lock_box_btn.setChecked(is_locked)
             self.toggle_lock_box_btn.setText("解锁(K)" if is_locked else "锁定(K)")
         finally:
@@ -5146,6 +5309,18 @@ class LabelingStudioTab(QWidget):
         self._refresh_box_detail(self.canvas.selected_index())
         self._refresh_action_states()
 
+    def _on_shape_item_changed(self, item: QListWidgetItem) -> None:
+        """响应右侧目标框列表每行勾选框点击，直接切换对应单框的临时显隐状态。"""
+        if self._syncing_lists or self._doc is None:
+            return
+        row = self.shape_list.row(item)
+        if not (0 <= row < len(self._doc.boxes)):
+            return
+        want_visible = item.checkState() == Qt.CheckState.Checked
+        if want_visible == self.canvas.is_box_visible(row):
+            return
+        self._set_box_visible_from_list(row, want_visible)
+
     def _on_shape_double_clicked(self, _item: QListWidgetItem) -> None:
         row = self.shape_list.currentRow()
         if row >= 0:
@@ -5172,9 +5347,21 @@ class LabelingStudioTab(QWidget):
             f"批量修改 {len(sel_indices)} 个框类别... (C)" if is_multi else "修改类别... (C)"
         )
         relabel_act.setEnabled(not is_locked)
-        hide_act = menu.addAction("显示此框 (V)" if is_hidden else "隐藏此框 (V)")
+        hide_act = menu.addAction(
+            ("批量显示选中框" if is_multi else "显示此框")
+            if is_hidden
+            else ("批量隐藏选中框 (V)" if is_multi else "隐藏此框 (V)")
+        )
+        solo_box_act = menu.addAction("仅显示此框（单显巡检）")
+        solo_box_act.setEnabled(not is_multi)
+        seq_show_act = menu.addAction("顺序显示上一个隐藏框 (U)")
+        seq_show_act.setEnabled(bool(self._hidden_box_order or self._hidden_classes))
         lock_act = menu.addAction("解锁此框 (K)" if is_locked else "锁定此框 (K)")
-        show_all_act = menu.addAction("显示全部框与类别")
+        hide_all_act = menu.addAction("隐藏全部框 (Ctrl+H)")
+        hide_all_act.setEnabled(
+            any(self.canvas.is_box_visible(i) for i in range(len(self._doc.boxes)))
+        )
+        show_all_act = menu.addAction("显示全部框与类别 (Ctrl+H)")
         show_all_act.setEnabled(bool(self._hidden_box_indices or self._hidden_classes))
         unlock_all_act = menu.addAction("解锁全部框")
         unlock_all_act.setEnabled(bool(self._locked_box_indices))
@@ -5200,9 +5387,21 @@ class LabelingStudioTab(QWidget):
         elif chosen is relabel_act:
             self._prompt_relabel_selected_box()
         elif chosen is hide_act:
-            self._toggle_box_hidden(row)
+            if is_multi:
+                self._toggle_selected_box_hidden()
+            else:
+                self._toggle_box_hidden(row)
+        elif chosen is solo_box_act:
+            self._solo_box_at(row)
+        elif chosen is seq_show_act:
+            self._sequential_show_box()
         elif chosen is lock_act:
-            self._toggle_box_locked(row)
+            if is_multi:
+                self._toggle_selected_box_locked()
+            else:
+                self._toggle_box_locked(row)
+        elif chosen is hide_all_act:
+            self._hide_all_boxes()
         elif chosen is show_all_act:
             self._show_all_boxes_and_classes()
         elif chosen is unlock_all_act:
@@ -5235,7 +5434,9 @@ class LabelingStudioTab(QWidget):
             )
             relabel_act.setEnabled(not is_locked)
             focus_act = menu.addAction("聚焦居中查看")
-            hide_act = menu.addAction("隐藏此框 (V)")
+            hide_act = menu.addAction("批量隐藏选中框 (V)" if is_multi else "隐藏此框 (V)")
+            solo_box_act = menu.addAction("仅显示此框（单显巡检）")
+            solo_box_act.setEnabled(not is_multi)
             lock_act = menu.addAction("解锁此框 (K)" if is_locked else "锁定此框 (K)")
             menu.addSeparator()
             dup_act = menu.addAction("复制框 (Ctrl+D)")
@@ -5259,9 +5460,14 @@ class LabelingStudioTab(QWidget):
             elif chosen is focus_act:
                 self.canvas.focus_box(hit_idx)
             elif chosen is hide_act:
-                self._toggle_box_hidden(hit_idx)
+                self._sequential_hide_box()
+            elif chosen is solo_box_act:
+                self._solo_box_at(hit_idx)
             elif chosen is lock_act:
-                self._toggle_box_locked(hit_idx)
+                if is_multi:
+                    self._toggle_selected_box_locked()
+                else:
+                    self._toggle_box_locked(hit_idx)
             elif chosen is dup_act:
                 self._duplicate_selected_box()
             elif chosen is copy_act:
@@ -5316,9 +5522,27 @@ class LabelingStudioTab(QWidget):
         mark_issue_act = menu.addAction("标记 / 编辑本图问题备注... (I)")
         select_all_act = menu.addAction("全选可见目标框 (Ctrl+A)")
         select_all_act.setEnabled(bool(self._doc.boxes))
+        has_visible_box = any(self.canvas.is_box_visible(i) for i in range(len(self._doc.boxes)))
+        seq_hide_vis_act = None
+        seq_show_vis_act = None
+        hide_all_vis_act = None
         show_all_vis_act = None
-        if self._hidden_box_indices or self._hidden_classes:
-            show_all_vis_act = menu.addAction("显示全部隐藏框与类别")
+        solo_inspect_act = None
+        if self._doc.boxes:
+            menu.addSeparator()
+            if has_visible_box:
+                seq_hide_vis_act = menu.addAction("顺序隐藏下一个框 (V)")
+            if self._hidden_box_order or self._hidden_classes:
+                seq_show_vis_act = menu.addAction("顺序显示上一个隐藏框 (U)")
+            if has_visible_box:
+                hide_all_vis_act = menu.addAction("隐藏全部目标框 (Ctrl+H)")
+            if self._hidden_box_indices or self._hidden_classes:
+                show_all_vis_act = menu.addAction("显示全部隐藏框与类别 (Ctrl+H)")
+            solo_inspect_act = menu.addAction(
+                "退出逐框单显巡检 (Esc)"
+                if self._solo_inspect_index is not None
+                else "进入逐框单显巡检 (])"
+            )
         unlock_all_act = None
         if self._locked_box_indices:
             unlock_all_act = menu.addAction("解锁当前图全部框")
@@ -5357,8 +5581,16 @@ class LabelingStudioTab(QWidget):
             self._prompt_issue_note()
         elif chosen is select_all_act:
             self._select_all_visible_boxes()
+        elif seq_hide_vis_act is not None and chosen is seq_hide_vis_act:
+            self._sequential_hide_box()
+        elif seq_show_vis_act is not None and chosen is seq_show_vis_act:
+            self._sequential_show_box()
+        elif hide_all_vis_act is not None and chosen is hide_all_vis_act:
+            self._hide_all_boxes()
         elif show_all_vis_act is not None and chosen is show_all_vis_act:
             self._show_all_boxes_and_classes()
+        elif solo_inspect_act is not None and chosen is solo_inspect_act:
+            self._toggle_solo_inspect()
         elif unlock_all_act is not None and chosen is unlock_all_act:
             self._unlock_all_boxes()
 
@@ -5518,10 +5750,143 @@ class LabelingStudioTab(QWidget):
         menu.exec(self.view_enhance_menu_btn.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
 
     # ------------------------------------------------------------------
-    # 单框隐藏/锁定、按类别显隐 (Solo)、透明度面板与可搜索快速选类
+    # 单框顺序显隐、逐框单显巡检 (Solo)、锁定与按类别显隐
     # ------------------------------------------------------------------
     def _is_box_locked(self, idx: int) -> bool:
         return self._doc is not None and 0 <= idx < len(self._doc.boxes) and idx in self._locked_box_indices
+
+    def _reset_box_visibility_state(self) -> None:
+        """重置当前图的单框隐藏栈、顺序隐藏游标与逐框单显巡检状态（不影响跨图类别隐藏）。"""
+        self._hidden_box_indices.clear()
+        self._hidden_box_order.clear()
+        self._last_seq_hide_idx = None
+        self._solo_inspect_index = None
+        self._solo_pre_hidden_order = None
+
+    def _push_hidden_box(self, idx: int) -> bool:
+        """将单个框索引压入隐藏栈顶（去重，保证 `_hidden_box_order` 与集合一致）。"""
+        if idx in self._hidden_box_indices:
+            return False
+        self._hidden_box_indices.add(idx)
+        self._hidden_box_order.append(idx)
+        return True
+
+    def _remove_hidden_box(self, idx: int) -> bool:
+        """将单个框索引从隐藏集合与隐藏顺序栈中移除。"""
+        if idx not in self._hidden_box_indices:
+            return False
+        self._hidden_box_indices.discard(idx)
+        self._hidden_box_order = [i for i in self._hidden_box_order if i != idx]
+        return True
+
+    def _remap_hidden_boxes(self, old_to_new: dict[int, int]) -> None:
+        """在删除或清理目标框导致索引重排时，同步重映射隐藏栈、巡检快照与顺序游标。"""
+        self._hidden_box_order = [
+            old_to_new[i] for i in self._hidden_box_order if i in old_to_new
+        ]
+        self._hidden_box_indices = set(self._hidden_box_order)
+        if self._solo_pre_hidden_order is not None:
+            self._solo_pre_hidden_order = [
+                old_to_new[i] for i in self._solo_pre_hidden_order if i in old_to_new
+            ]
+        if self._last_seq_hide_idx is not None:
+            if self._last_seq_hide_idx in old_to_new:
+                self._last_seq_hide_idx = old_to_new[self._last_seq_hide_idx]
+            else:
+                prev_kept = [
+                    old_to_new[k] for k in old_to_new if k < self._last_seq_hide_idx
+                ]
+                self._last_seq_hide_idx = max(prev_kept) if prev_kept else None
+
+    def _prune_hidden_boxes(self, box_count: int) -> None:
+        """裁剪超出当前框总数的隐藏索引并同步集合与栈（用于撤销/重做后索引校验）。"""
+        self._hidden_box_order = [
+            i for i in self._hidden_box_order if 0 <= i < box_count
+        ]
+        self._hidden_box_indices = set(self._hidden_box_order)
+        if self._solo_pre_hidden_order is not None:
+            self._solo_pre_hidden_order = [
+                i for i in self._solo_pre_hidden_order if 0 <= i < box_count
+            ]
+        if self._last_seq_hide_idx is not None and not (0 <= self._last_seq_hide_idx < box_count):
+            self._last_seq_hide_idx = None
+
+    def _push_hidden_class(self, cls_name: str) -> None:
+        """记录被隐藏的类别名及其隐藏顺序（末尾为最近隐藏）。"""
+        if cls_name not in self._hidden_classes:
+            self._hidden_classes.add(cls_name)
+        if cls_name in self._hidden_classes_order:
+            self._hidden_classes_order.remove(cls_name)
+        self._hidden_classes_order.append(cls_name)
+
+    def _remove_hidden_class(self, cls_name: str) -> None:
+        """从隐藏类别集合与顺序栈中移除指定类别。"""
+        self._hidden_classes.discard(cls_name)
+        self._hidden_classes_order = [c for c in self._hidden_classes_order if c != cls_name]
+
+    @staticmethod
+    def _set_button_accent(btn: QPushButton, accent: str) -> None:
+        """更新按钮的动态 QSS 属性并在属性变化时触发重算样式。"""
+        if btn.property("accent") == accent:
+            return
+        btn.setProperty("accent", accent)
+        style = btn.style()
+        if style is not None:
+            style.unpolish(btn)
+            style.polish(btn)
+
+    def _solo_candidate_indices(self) -> list[int]:
+        """返回可参与逐框单显巡检的框索引列表（排除按类别隐藏与低于置信度阈值的框）。"""
+        if self._doc is None:
+            return []
+        min_conf = self.canvas.min_confidence()
+        candidates: list[int] = []
+        for idx, box in enumerate(self._doc.boxes):
+            if box.label in self._hidden_classes:
+                continue
+            if min_conf > 0.0 and box.score is not None and box.score < min_conf:
+                continue
+            candidates.append(idx)
+        return candidates
+
+    def _refresh_box_visibility_controls(self) -> None:
+        """刷新目标框卡片内显隐控制条的启停状态、高亮强调与栈顶预览提示。"""
+        boxes = self._doc.boxes if self._doc is not None else []
+        box_count = len(boxes)
+        visible_cnt = sum(1 for i in range(box_count) if self.canvas.is_box_visible(i))
+        has_hidden_box = any(0 <= i < box_count for i in self._hidden_box_order)
+        has_hidden_cls = bool(self._hidden_classes)
+        has_manual_hidden = has_hidden_box or has_hidden_cls
+        candidates = self._solo_candidate_indices()
+        in_solo = self._solo_inspect_index is not None and 0 <= self._solo_inspect_index < box_count
+
+        self.seq_hide_box_btn.setEnabled(visible_cnt > 0)
+        self.seq_show_box_btn.setEnabled(has_manual_hidden)
+        self.hide_all_boxes_btn.setEnabled(visible_cnt > 0)
+        self.show_all_boxes_btn.setEnabled(has_manual_hidden)
+        self._set_button_accent(self.seq_show_box_btn, "blue" if has_manual_hidden else "")
+        self._set_button_accent(self.show_all_boxes_btn, "blue" if has_manual_hidden else "")
+
+        # 动态在「显(U)」提示中预览下一个将按倒序恢复的目标框或类别
+        next_hint = ""
+        for cand in reversed(self._hidden_box_order):
+            if 0 <= cand < box_count:
+                next_hint = f"；下一个恢复：#{cand + 1}「{boxes[cand].label}」"
+                break
+        if not next_hint and self._hidden_classes_order:
+            next_hint = f"；下一个恢复类别：「{self._hidden_classes_order[-1]}」"
+        self.seq_show_box_btn.setToolTip(
+            f"顺序显示目标框：按最近隐藏倒序逐个恢复，每次显示 1 个（快捷键 U{next_hint}）"
+        )
+
+        self.solo_inspect_btn.blockSignals(True)
+        try:
+            self.solo_inspect_btn.setEnabled(bool(candidates) or in_solo)
+            self.solo_inspect_btn.setChecked(in_solo)
+        finally:
+            self.solo_inspect_btn.blockSignals(False)
+        self.solo_prev_btn.setEnabled(bool(candidates))
+        self.solo_next_btn.setEnabled(bool(candidates))
 
     def _warn_locked_box(self, idx: int) -> None:
         label = (
@@ -5536,10 +5901,18 @@ class LabelingStudioTab(QWidget):
     def _toggle_class_hidden(self, cls_name: str) -> None:
         """切换指定类别在画布上的临时可见性（跨图保持，绝不改动标注文件）。"""
         if cls_name in self._hidden_classes:
-            self._hidden_classes.discard(cls_name)
+            self._remove_hidden_class(cls_name)
             msg = f"已恢复显示类别「{cls_name}」"
         else:
-            self._hidden_classes.add(cls_name)
+            self._push_hidden_class(cls_name)
+            if (
+                self._solo_inspect_index is not None
+                and self._doc is not None
+                and 0 <= self._solo_inspect_index < len(self._doc.boxes)
+                and self._doc.boxes[self._solo_inspect_index].label == cls_name
+            ):
+                self._solo_inspect_index = None
+                self._solo_pre_hidden_order = None
             msg = f"已临时隐藏类别「{cls_name}」（不影响保存与训练）"
         self.canvas.set_hidden_classes(self._hidden_classes)
         self._refresh_class_counts()
@@ -5549,13 +5922,15 @@ class LabelingStudioTab(QWidget):
             self.canvas.show_hud_message(msg, color="#0969da", duration_ms=1500)
 
     def _solo_class(self, cls_name: str) -> None:
-        """仅显示指定类别，临时隐藏类别清单中的其它所有类别（Solo 检查模式）。"""
-        others = {c for c in self._classes if c != cls_name}
-        self._hidden_classes = others
+        """仅显示指定类别，临时隐藏类别清单中的其它所有类别（类别 Solo 检查模式）。"""
+        others = [c for c in self._classes if c != cls_name]
+        self._hidden_classes = set(others)
+        # 按列表逆序入栈，使列表最靠前的隐藏类别在倒序恢复时先恢复
+        self._hidden_classes_order = list(reversed(others))
         self.canvas.set_hidden_classes(self._hidden_classes)
         self._refresh_class_counts()
         self._refresh_shape_list(selected_idx=self.canvas.selected_index())
-        msg = f"仅显示类别「{cls_name}」（隐藏其余 {len(others)} 类，点「全显」恢复）"
+        msg = f"仅显示类别「{cls_name}」（隐藏其余 {len(others)} 类，按 U 逐个恢复或点「全显」）"
         self.save_state_label.setText(msg)
         if self.isVisible() and self._doc is not None:
             self.canvas.show_hud_message(msg, color="#0969da", duration_ms=1800)
@@ -5565,6 +5940,7 @@ class LabelingStudioTab(QWidget):
         if not self._hidden_classes:
             return
         self._hidden_classes.clear()
+        self._hidden_classes_order.clear()
         self.canvas.set_hidden_classes(set())
         self._refresh_class_counts()
         self._refresh_shape_list(selected_idx=self.canvas.selected_index())
@@ -5573,30 +5949,432 @@ class LabelingStudioTab(QWidget):
         if self.isVisible() and self._doc is not None:
             self.canvas.show_hud_message(msg, color="#0969da", duration_ms=1300)
 
+    def _set_box_visible_from_list(self, idx: int, visible: bool) -> None:
+        """由目标框列表复选框直接设置单个框的临时可见性，同步维护隐藏顺序栈与巡检状态。"""
+        if self._doc is None or not (0 <= idx < len(self._doc.boxes)):
+            return
+        box = self._doc.boxes[idx]
+        if visible:
+            self._remove_hidden_box(idx)
+            if box.label in self._hidden_classes:
+                self._remove_hidden_class(box.label)
+            self.canvas.set_hidden_classes(self._hidden_classes)
+            self.canvas.set_hidden_box_indices(self._hidden_box_indices)
+            if not self.canvas.is_box_visible(idx):
+                msg = f"目标框 #{idx + 1}「{box.label}」低于当前置信度阈值，请先调低或重置置信度滑块"
+                self._refresh_shape_list(
+                    selected_idx=self.canvas.selected_index(),
+                    selected_indices=self.canvas.selected_indices(),
+                )
+                self.save_state_label.setText(msg)
+                if self.isVisible():
+                    self.canvas.show_hud_message(msg, color="#bf8700", duration_ms=1700)
+                return
+            if self._solo_inspect_index is not None and idx != self._solo_inspect_index:
+                self._solo_inspect_index = None
+                self._solo_pre_hidden_order = None
+            msg = f"已显示目标框 #{idx + 1}「{box.label}」"
+        else:
+            if self._solo_inspect_index is not None:
+                self._solo_inspect_index = None
+                self._solo_pre_hidden_order = None
+            self._push_hidden_box(idx)
+            self._last_seq_hide_idx = idx
+            self.canvas.set_hidden_box_indices(self._hidden_box_indices)
+            cur_sel = self.canvas.selected_indices()
+            if idx in cur_sel:
+                remaining_sel = [i for i in cur_sel if i != idx]
+                if remaining_sel:
+                    primary = (
+                        self.canvas.selected_index()
+                        if self.canvas.selected_index() in remaining_sel
+                        else remaining_sel[-1]
+                    )
+                    self.canvas.select_boxes(remaining_sel, primary=primary, emit_signal=False)
+                else:
+                    self.canvas.select_box(-1, emit_signal=False)
+            msg = f"已隐藏目标框 #{idx + 1}「{box.label}」（按 U 倒序恢复，或再次勾选）"
+        self._refresh_class_counts()
+        self._refresh_shape_list(
+            selected_idx=self.canvas.selected_index(),
+            selected_indices=self.canvas.selected_indices(),
+        )
+        self._refresh_action_states()
+        self.save_state_label.setText(msg)
+        if self.isVisible():
+            self.canvas.show_hud_message(msg, color="#0969da", duration_ms=1400)
+
+    def _sequential_hide_box(self) -> None:
+        """顺序隐藏目标框（快捷键 V）：优先隐藏当前选中的可见框，否则顺延隐藏下一个可见框。"""
+        if self._doc is None or not self._doc.boxes:
+            return
+        cur_sel = self.canvas.selected_indices()
+        sel_visible = [i for i in cur_sel if self.canvas.is_box_visible(i)]
+        if sel_visible:
+            if self._solo_inspect_index is not None:
+                self._solo_inspect_index = None
+                self._solo_pre_hidden_order = None
+            if len(sel_visible) == 1:
+                idx = sel_visible[0]
+                self._push_hidden_box(idx)
+                self._last_seq_hide_idx = idx
+                box = self._doc.boxes[idx]
+                msg = f"已隐藏目标框 #{idx + 1}「{box.label}」（再按 V 顺序隐藏下一个，按 U 倒序恢复）"
+                scroll_target = idx
+            else:
+                # 批量选中多个可见框时按编号降序压栈，便于按 U 时顺着编号逐个恢复
+                for idx in reversed(sel_visible):
+                    self._push_hidden_box(idx)
+                self._last_seq_hide_idx = sel_visible[-1]
+                msg = f"已隐藏选中的 {len(sel_visible)} 个目标框（按 U 逐个恢复）"
+                scroll_target = sel_visible[0]
+            hidden_just_now = set(sel_visible)
+            remaining_sel = [i for i in cur_sel if i not in hidden_just_now]
+            if remaining_sel:
+                primary = (
+                    self.canvas.selected_index()
+                    if self.canvas.selected_index() in remaining_sel
+                    else remaining_sel[-1]
+                )
+                self.canvas.select_boxes(remaining_sel, primary=primary, emit_signal=False)
+            else:
+                self.canvas.select_box(-1, emit_signal=False)
+            self.canvas.set_hidden_box_indices(self._hidden_box_indices)
+            self._refresh_shape_list(
+                selected_idx=self.canvas.selected_index(),
+                selected_indices=self.canvas.selected_indices(),
+                scroll_to_idx=scroll_target,
+            )
+            self._refresh_action_states()
+            self.save_state_label.setText(msg)
+            if self.isVisible():
+                self.canvas.show_hud_message(msg, color="#0969da", duration_ms=1400)
+            return
+
+        # 未选中可见框时，按顺序寻找下一个可见框（从上次隐藏位置往后顺延并环绕）
+        visible = [i for i in range(len(self._doc.boxes)) if self.canvas.is_box_visible(i)]
+        if not visible:
+            msg = "当前图目标框已全部隐藏（按 U 顺序显示，Ctrl+H 全部显示）"
+            self.save_state_label.setText(msg)
+            if self.isVisible():
+                self.canvas.show_hud_message(msg, color="#57606a", duration_ms=1400)
+            return
+        if self._last_seq_hide_idx is not None:
+            target = next((i for i in visible if i > self._last_seq_hide_idx), visible[0])
+        else:
+            target = visible[0]
+        if self._solo_inspect_index is not None:
+            self._solo_inspect_index = None
+            self._solo_pre_hidden_order = None
+        self._push_hidden_box(target)
+        self._last_seq_hide_idx = target
+        self.canvas.set_hidden_box_indices(self._hidden_box_indices)
+        if target in cur_sel:
+            self.canvas.select_box(-1, emit_signal=False)
+        rem_vis = len(visible) - 1
+        box = self._doc.boxes[target]
+        rem_text = f"剩余 {rem_vis} 个可见" if rem_vis > 0 else "已全部隐藏"
+        msg = f"已顺序隐藏 #{target + 1}「{box.label}」（{rem_text} · 按 U 倒序恢复）"
+        self._refresh_shape_list(
+            selected_idx=self.canvas.selected_index(),
+            selected_indices=self.canvas.selected_indices(),
+            scroll_to_idx=target,
+        )
+        self._refresh_action_states()
+        self.save_state_label.setText(msg)
+        if self.isVisible():
+            self.canvas.show_hud_message(msg, color="#0969da", duration_ms=1400)
+
+    def _sequential_show_box(self) -> None:
+        """顺序显示目标框（快捷键 U）：按最近隐藏倒序（LIFO）每次恢复显示 1 个框或类别。"""
+        if self._doc is None:
+            return
+        box_count = len(self._doc.boxes)
+        target_idx: int | None = None
+        while self._hidden_box_order:
+            cand = self._hidden_box_order.pop()
+            self._hidden_box_indices.discard(cand)
+            if 0 <= cand < box_count:
+                target_idx = cand
+                break
+
+        if target_idx is not None:
+            box = self._doc.boxes[target_idx]
+            cls_restored = False
+            if box.label in self._hidden_classes:
+                self._remove_hidden_class(box.label)
+                cls_restored = True
+            self.canvas.set_hidden_classes(self._hidden_classes)
+            self.canvas.set_hidden_box_indices(self._hidden_box_indices)
+            visible_now = [i for i in range(box_count) if self.canvas.is_box_visible(i)]
+            if self._solo_inspect_index is not None and len(visible_now) != 1:
+                self._solo_inspect_index = None
+                self._solo_pre_hidden_order = None
+            self.canvas.select_box(target_idx, emit_signal=False)
+            self.canvas.ensure_box_visible(target_idx)
+            rem_hidden = len(self._hidden_box_order)
+            rem_note = f"还剩 {rem_hidden} 个单框隐藏" if rem_hidden > 0 else "单框隐藏已全部恢复"
+            extra_cls = f"（并恢复类别「{box.label}」）" if cls_restored else ""
+            msg = f"已顺序显示 #{target_idx + 1}「{box.label}」{extra_cls}（{rem_note}）"
+            self._refresh_class_counts()
+            self._refresh_shape_list(
+                selected_idx=target_idx,
+                selected_indices=[target_idx],
+                scroll_to_idx=target_idx,
+            )
+            self._refresh_action_states()
+            self.save_state_label.setText(msg)
+            if self.isVisible():
+                self.canvas.show_hud_message(msg, color="#0969da", duration_ms=1400)
+            return
+
+        # 单框隐藏栈为空时，继续按最近隐藏倒序逐个恢复被隐藏的类别
+        if self._hidden_classes:
+            present_labels = {b.label for b in self._doc.boxes}
+            chosen_cls: str | None = None
+            for cls_name in reversed(self._hidden_classes_order):
+                if cls_name in self._hidden_classes and cls_name in present_labels:
+                    chosen_cls = cls_name
+                    break
+            if chosen_cls is None:
+                while self._hidden_classes_order:
+                    cand_cls = self._hidden_classes_order.pop()
+                    if cand_cls in self._hidden_classes:
+                        chosen_cls = cand_cls
+                        break
+            if chosen_cls is None:
+                chosen_cls = sorted(self._hidden_classes)[0]
+            self._remove_hidden_class(chosen_cls)
+            self.canvas.set_hidden_classes(self._hidden_classes)
+            if self._solo_inspect_index is not None:
+                self._solo_inspect_index = None
+                self._solo_pre_hidden_order = None
+            rem_cls = len(self._hidden_classes)
+            rem_note = f"还剩 {rem_cls} 个类别隐藏" if rem_cls > 0 else "已恢复全部隐藏类别"
+            msg = f"已顺序恢复显示类别「{chosen_cls}」（{rem_note}）"
+            self._refresh_class_counts()
+            self._refresh_shape_list(
+                selected_idx=self.canvas.selected_index(),
+                selected_indices=self.canvas.selected_indices(),
+            )
+            self._refresh_action_states()
+            self.save_state_label.setText(msg)
+            if self.isVisible():
+                self.canvas.show_hud_message(msg, color="#0969da", duration_ms=1400)
+            return
+
+        min_conf = self.canvas.min_confidence()
+        low_conf_cnt = (
+            sum(
+                1
+                for b in self._doc.boxes
+                if b.score is not None and b.score < min_conf
+            )
+            if min_conf > 0.0
+            else 0
+        )
+        msg = (
+            f"当前已无手动隐藏框（另有 {low_conf_cnt} 个低分框被置信度滑块过滤）"
+            if low_conf_cnt > 0
+            else "当前图目标框已全部显示"
+        )
+        self.save_state_label.setText(msg)
+        if self.isVisible():
+            self.canvas.show_hud_message(msg, color="#57606a", duration_ms=1300)
+
+    def _hide_all_boxes(self) -> None:
+        """一键隐藏当前图全部可见目标框（按编号降序入栈，便于按 U 从 #1 起顺序逐个恢复）。"""
+        if self._doc is None or not self._doc.boxes:
+            return
+        visible = [i for i in range(len(self._doc.boxes)) if self.canvas.is_box_visible(i)]
+        if not visible:
+            msg = "当前图目标框已全部隐藏（按 U 顺序显示，Ctrl+H 全部显示）"
+            self.save_state_label.setText(msg)
+            if self.isVisible():
+                self.canvas.show_hud_message(msg, color="#57606a", duration_ms=1300)
+            return
+        self._solo_inspect_index = None
+        self._solo_pre_hidden_order = None
+        # 按编号降序压入隐藏栈，让最小编号位于栈顶：紧接着按 U 时按 #1 -> #2 -> ... 顺次显示
+        for idx in reversed(visible):
+            self._push_hidden_box(idx)
+        self._last_seq_hide_idx = visible[-1]
+        self.canvas.select_box(-1, emit_signal=False)
+        self.canvas.set_hidden_box_indices(self._hidden_box_indices)
+        self._refresh_shape_list(selected_idx=-1)
+        self._refresh_action_states()
+        msg = f"已隐藏全部 {len(visible)} 个目标框（按 U 顺序显示，Ctrl+H / 全显 一键恢复）"
+        self.save_state_label.setText(msg)
+        if self.isVisible():
+            self.canvas.show_hud_message(msg, color="#0969da", duration_ms=1500)
+
+    def _toggle_hide_show_all_boxes(self) -> None:
+        """一键切换全部隐藏 / 全部显示（快捷键 Ctrl+H；单显巡检中直接退出并全部显示）。"""
+        if self._doc is None or not self._doc.boxes:
+            if self._hidden_classes:
+                self._show_all_boxes_and_classes()
+            return
+        if self._solo_inspect_index is not None:
+            self._show_all_boxes_and_classes()
+            return
+        has_visible = any(self.canvas.is_box_visible(i) for i in range(len(self._doc.boxes)))
+        if has_visible:
+            self._hide_all_boxes()
+        else:
+            self._show_all_boxes_and_classes()
+
+    def _apply_solo_target_state(self, target_idx: int) -> None:
+        """仅保留 `target_idx` 可见并把当前图其余框按编号降序写入隐藏栈，不触发 UI 重绘。"""
+        if self._doc is None:
+            return
+        others = [i for i in range(len(self._doc.boxes)) if i != target_idx]
+        self._hidden_box_order = list(reversed(others))
+        self._hidden_box_indices = set(others)
+        self._solo_inspect_index = target_idx
+
+    def _solo_box_at(self, target_idx: int, *, save_pre_state: bool = True) -> None:
+        """进入或切换到逐框单显（Solo 巡检），仅显示并聚焦 `target_idx` 这一个目标框。"""
+        if self._doc is None or not (0 <= target_idx < len(self._doc.boxes)):
+            return
+        box = self._doc.boxes[target_idx]
+        if box.label in self._hidden_classes:
+            self._remove_hidden_class(box.label)
+        if self._solo_inspect_index is None and save_pre_state:
+            self._solo_pre_hidden_order = list(self._hidden_box_order)
+        self._apply_solo_target_state(target_idx)
+        self.canvas.set_hidden_classes(self._hidden_classes)
+        self.canvas.set_hidden_box_indices(self._hidden_box_indices)
+        self.canvas.select_box(target_idx, emit_signal=False)
+        self.canvas.ensure_box_visible(target_idx)
+        self._refresh_class_counts()
+        self._refresh_shape_list(
+            selected_idx=target_idx,
+            selected_indices=[target_idx],
+            scroll_to_idx=target_idx,
+        )
+        self._refresh_action_states()
+        candidates = self._solo_candidate_indices()
+        pos = candidates.index(target_idx) + 1 if target_idx in candidates else 1
+        total = max(1, len(candidates))
+        msg = f"单显巡检 {pos}/{total}：#{target_idx + 1}「{box.label}」（按 [ / ] 切换，Esc 退出）"
+        self.save_state_label.setText(msg)
+        if self.isVisible():
+            self.canvas.show_hud_message(msg, color="#bf8700", duration_ms=1500)
+
+    def _toggle_solo_inspect(self) -> None:
+        """开关逐框单显（Solo 巡检）模式：开启时独显当前选中框或首框，关闭时恢复进入前显隐态。"""
+        if self._solo_inspect_index is not None:
+            self._exit_solo_inspect(restore_previous=True)
+            return
+        candidates = self._solo_candidate_indices()
+        if not candidates:
+            self._refresh_box_visibility_controls()
+            msg = "当前图没有可单显巡检的目标框"
+            self.save_state_label.setText(msg)
+            if self.isVisible():
+                self.canvas.show_hud_message(msg, color="#57606a", duration_ms=1300)
+            return
+        cur = self.canvas.selected_index()
+        start_idx = cur if cur in candidates else candidates[0]
+        self._solo_box_at(start_idx, save_pre_state=True)
+
+    def _step_solo_inspect(self, delta: int) -> None:
+        """在逐框单显巡检模式下切换到下一个（`delta>0`）或上一个（`delta<0`）框；未开启时自动进入。"""
+        candidates = self._solo_candidate_indices()
+        if not candidates:
+            msg = "当前图没有可单显巡检的目标框"
+            self.save_state_label.setText(msg)
+            if self.isVisible():
+                self.canvas.show_hud_message(msg, color="#57606a", duration_ms=1300)
+            return
+        if self._solo_inspect_index is None:
+            cur = self.canvas.selected_index()
+            if cur in candidates:
+                visible_now = [
+                    i for i in range(len(self._doc.boxes)) if self.canvas.is_box_visible(i)
+                ] if self._doc is not None else []
+                if visible_now == [cur] and len(candidates) > 1:
+                    pos = candidates.index(cur)
+                    target = candidates[(pos + delta) % len(candidates)]
+                else:
+                    target = cur
+            else:
+                target = candidates[0] if delta >= 0 else candidates[-1]
+            self._solo_box_at(target, save_pre_state=True)
+            return
+
+        if self._solo_inspect_index in candidates:
+            pos = candidates.index(self._solo_inspect_index)
+            target = candidates[(pos + delta) % len(candidates)]
+        else:
+            target = candidates[0] if delta >= 0 else candidates[-1]
+        self._solo_box_at(target, save_pre_state=False)
+
+    def _exit_solo_inspect(self, *, restore_previous: bool) -> None:
+        """退出逐框单显巡检模式；`restore_previous=True` 时恢复进入巡检前的单框隐藏状态。"""
+        if self._solo_inspect_index is None:
+            self._refresh_box_visibility_controls()
+            return
+        pre_order = self._solo_pre_hidden_order
+        self._solo_inspect_index = None
+        self._solo_pre_hidden_order = None
+        if restore_previous and self._doc is not None:
+            box_count = len(self._doc.boxes)
+            restored = [i for i in (pre_order or []) if 0 <= i < box_count]
+            self._hidden_box_order = restored
+            self._hidden_box_indices = set(restored)
+            self.canvas.set_hidden_box_indices(self._hidden_box_indices)
+            self._refresh_shape_list(
+                selected_idx=self.canvas.selected_index(),
+                selected_indices=self.canvas.selected_indices(),
+            )
+            self._refresh_action_states()
+            msg = "已退出逐框单显巡检"
+            self.save_state_label.setText(msg)
+            if self.isVisible():
+                self.canvas.show_hud_message(msg, color="#0969da", duration_ms=1300)
+        else:
+            self._refresh_box_visibility_controls()
+
     def _toggle_box_hidden(self, idx: int) -> None:
-        """切换当前图单个目标框的临时可见性（若所属类别正被隐藏，则先恢复该类别显示）。"""
+        """切换当前图单个目标框的临时可见性（供详情卡片与右键菜单定点开关；同步维护隐藏顺序栈）。"""
         if self._doc is None or not (0 <= idx < len(self._doc.boxes)):
             return
         box = self._doc.boxes[idx]
         if idx in self._hidden_box_indices:
-            self._hidden_box_indices.discard(idx)
-            self._hidden_classes.discard(box.label)
+            self._remove_hidden_box(idx)
+            self._remove_hidden_class(box.label)
+            if self._solo_inspect_index is not None and idx != self._solo_inspect_index:
+                self._solo_inspect_index = None
+                self._solo_pre_hidden_order = None
             msg = f"已恢复显示目标框 #{idx + 1}「{box.label}」"
         elif box.label in self._hidden_classes:
-            self._hidden_classes.discard(box.label)
+            self._remove_hidden_class(box.label)
+            if self._solo_inspect_index is not None:
+                self._solo_inspect_index = None
+                self._solo_pre_hidden_order = None
             msg = f"已恢复显示所属类别「{box.label}」"
         else:
-            self._hidden_box_indices.add(idx)
-            msg = f"已临时隐藏目标框 #{idx + 1}「{box.label}」（按 V 或点「全显」恢复）"
+            if self._solo_inspect_index is not None:
+                self._solo_inspect_index = None
+                self._solo_pre_hidden_order = None
+            self._push_hidden_box(idx)
+            self._last_seq_hide_idx = idx
+            msg = f"已临时隐藏目标框 #{idx + 1}「{box.label}」（按 U 倒序恢复，或点「全显」）"
         self.canvas.set_hidden_classes(self._hidden_classes)
         self.canvas.set_hidden_box_indices(self._hidden_box_indices)
         self._refresh_class_counts()
-        self._refresh_shape_list(selected_idx=self.canvas.selected_index())
+        self._refresh_shape_list(
+            selected_idx=self.canvas.selected_index(),
+            selected_indices=self.canvas.selected_indices(),
+        )
+        self._refresh_action_states()
         self.save_state_label.setText(msg)
         if self.isVisible():
             self.canvas.show_hud_message(msg, color="#0969da", duration_ms=1400)
 
     def _toggle_selected_box_hidden(self) -> None:
+        """切换当前选中框（单选或多选）的临时显隐状态，同步维护隐藏顺序栈。"""
         sel_indices = self.canvas.selected_indices()
         if not sel_indices or self._doc is None:
             return
@@ -5604,18 +6382,23 @@ class LabelingStudioTab(QWidget):
             self._toggle_box_hidden(sel_indices[0])
             return
         all_hidden = all(i in self._hidden_box_indices for i in sel_indices)
+        if self._solo_inspect_index is not None:
+            self._solo_inspect_index = None
+            self._solo_pre_hidden_order = None
         if all_hidden:
             for i in sel_indices:
-                self._hidden_box_indices.discard(i)
+                self._remove_hidden_box(i)
             msg = f"已恢复显示选中的 {len(sel_indices)} 个目标框"
         else:
-            for i in sel_indices:
-                self._hidden_box_indices.add(i)
-            msg = f"已批量隐藏选中的 {len(sel_indices)} 个目标框"
+            for i in reversed(sel_indices):
+                self._push_hidden_box(i)
+            self._last_seq_hide_idx = sel_indices[-1]
+            msg = f"已批量隐藏选中的 {len(sel_indices)} 个目标框（按 U 逐个恢复）"
         self.canvas.set_hidden_box_indices(self._hidden_box_indices)
         self._refresh_shape_list(
             selected_idx=self.canvas.selected_index(), selected_indices=sel_indices
         )
+        self._refresh_action_states()
         self.save_state_label.setText(msg)
         if self.isVisible():
             self.canvas.show_hud_message(msg, color="#0969da", duration_ms=1400)
@@ -5671,15 +6454,24 @@ class LabelingStudioTab(QWidget):
             self.canvas.show_hud_message(msg, color=color, duration_ms=1500)
 
     def _show_all_boxes_and_classes(self) -> None:
-        """一键恢复显示当前图所有被隐藏的单框与类别。"""
-        if not self._hidden_box_indices and not self._hidden_classes:
+        """一键恢复显示当前图所有被隐藏的单框与类别，并退出逐框单显巡检。"""
+        if (
+            not self._hidden_box_indices
+            and not self._hidden_classes
+            and self._solo_inspect_index is None
+        ):
             return
-        self._hidden_box_indices.clear()
+        self._reset_box_visibility_state()
         self._hidden_classes.clear()
+        self._hidden_classes_order.clear()
         self.canvas.set_hidden_box_indices(set())
         self.canvas.set_hidden_classes(set())
         self._refresh_class_counts()
-        self._refresh_shape_list(selected_idx=self.canvas.selected_index())
+        self._refresh_shape_list(
+            selected_idx=self.canvas.selected_index(),
+            selected_indices=self.canvas.selected_indices(),
+        )
+        self._refresh_action_states()
         msg = "已恢复显示全部目标框与类别"
         self.save_state_label.setText(msg)
         if self.isVisible() and self._doc is not None:
@@ -6018,19 +6810,24 @@ class LabelingStudioTab(QWidget):
 
         self._push_undo_snapshot()
         kept_boxes: list[RectAnnotation] = []
-        new_hidden: set[int] = set()
+        old_to_new: dict[int, int] = {}
         new_locked: set[int] = set()
         for old_i, b in enumerate(self._doc.boxes):
             if old_i in to_remove:
                 continue
             new_i = len(kept_boxes)
             kept_boxes.append(b)
-            if old_i in self._hidden_box_indices:
-                new_hidden.add(new_i)
+            old_to_new[old_i] = new_i
             if old_i in self._locked_box_indices:
                 new_locked.add(new_i)
         self._doc.boxes = kept_boxes
-        self._hidden_box_indices = new_hidden
+        self._remap_hidden_boxes(old_to_new)
+        if self._solo_inspect_index is not None:
+            if self._solo_inspect_index in old_to_new:
+                self._solo_inspect_index = old_to_new[self._solo_inspect_index]
+            else:
+                self._solo_inspect_index = None
+                self._solo_pre_hidden_order = None
         self._locked_box_indices = new_locked
         self._apply_boxes_change(selected_idx=-1)
         extra = f"（保留 {skipped_locked} 个锁定框）" if skipped_locked else ""

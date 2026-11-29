@@ -4080,3 +4080,253 @@ def test_label_audit_dialog_avoids_dir_prefill_and_discovers_latest_best_pt(
         assert "已自动载入最近训练权重" in dlg_found.summary_label.text()
     finally:
         dlg_found.close()
+
+
+def test_workbench_sequential_visibility_stack_checkbox_and_solo_inspect(
+    qt_app: QApplication, tmp_path: Path
+) -> None:
+    """验证顺序隐藏(V)、倒序顺序显示(U)、一键全隐/全显(Ctrl+H)、列表复选框与逐框单显巡检([ / ])。"""
+    from yolo_studio.gui.shortcut_help_dialog import WORKBENCH_SHORTCUT_GROUPS
+
+    frames_dir = tmp_path / "seq_vis_frames"
+    f0 = frames_dir / "f0.jpg"
+    f1 = frames_dir / "f1.jpg"
+    _write_sample_frame(f0, (400, 300))
+    _write_sample_frame(f1, (400, 300))
+
+    def _write_doc(img: Path, specs: list[tuple[str, float, float, float, float]]) -> None:
+        img.with_suffix(".json").write_text(
+            json.dumps(
+                {
+                    "version": "1.0",
+                    "flags": {},
+                    "shapes": [
+                        {
+                            "label": lb,
+                            "points": [[x1, y1], [x2, y2]],
+                            "shape_type": "rectangle",
+                            "flags": {},
+                        }
+                        for lb, x1, y1, x2, y2 in specs
+                    ],
+                    "imagePath": img.name,
+                    "imageHeight": 300,
+                    "imageWidth": 400,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+    _write_doc(
+        f0,
+        [
+            ("hero", 20.0, 20.0, 100.0, 100.0),
+            ("monster", 130.0, 40.0, 210.0, 120.0),
+            ("item", 250.0, 60.0, 330.0, 140.0),
+        ],
+    )
+    _write_doc(
+        f1,
+        [
+            ("hero", 40.0, 40.0, 120.0, 120.0),
+            ("item", 180.0, 60.0, 260.0, 140.0),
+        ],
+    )
+
+    # 校验快捷键速查面板已同步登记 V / U / Ctrl+H / [ / ]
+    all_shortcut_keys = {k for _grp, items in WORKBENCH_SHORTCUT_GROUPS for k, _desc in items}
+    assert {"V", "U", "Ctrl+H", "[ / ]"}.issubset(all_shortcut_keys)
+
+    win = _make_window(tmp_path)
+    win.show()
+    QTest.qWaitForWindowExposed(win)
+    qt_app.processEvents()
+    try:
+        tab = win.labeling_tab
+        win.tabs.setCurrentWidget(tab)
+        assert tab.open_directory(frames_dir) is True
+        qt_app.processEvents()
+        assert tab._doc is not None and len(tab._doc.boxes) == 3
+
+        # 显隐控制条在窄侧栏下保持紧凑不撑爆
+        assert tab.box_vis_bar.sizeHint().width() <= 270
+        assert tab.seq_hide_box_btn.isEnabled() is True
+        assert tab.seq_show_box_btn.isEnabled() is False
+        assert tab.hide_all_boxes_btn.isEnabled() is True
+        assert tab.show_all_boxes_btn.isEnabled() is False
+        assert all(
+            tab.shape_list.item(i).checkState() == Qt.CheckState.Checked for i in range(3)
+        )
+
+        # 1) 未选框时连续按 V 顺序隐藏 #0 -> #1 -> #2，再连续按 U 按最近隐藏倒序恢复 #2 -> #1 -> #0
+        QTest.keyClick(tab.canvas, Qt.Key.Key_V)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, True, True]
+        assert tab.shape_list.item(0).checkState() == Qt.CheckState.Unchecked
+        assert tab.seq_show_box_btn.isEnabled() is True
+        assert tab.show_all_boxes_btn.isEnabled() is True
+
+        QTest.keyClick(tab.canvas, Qt.Key.Key_V)
+        QTest.keyClick(tab.canvas, Qt.Key.Key_V)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, False]
+        assert tab._hidden_box_order == [0, 1, 2]
+        assert tab.seq_hide_box_btn.isEnabled() is False
+        assert tab._dirty is False
+
+        # 按 U 倒序逐个恢复（每次只显示 1 个，而不是全部显示）
+        QTest.keyClick(tab.canvas, Qt.Key.Key_U)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, True]
+        assert tab.canvas.selected_index() == 2
+
+        # 刚恢复的 #2 当前处于选中态，再按 V 立刻将其重新藏回栈顶
+        QTest.keyClick(tab.canvas, Qt.Key.Key_V)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, False]
+        assert tab._hidden_box_order == [0, 1, 2]
+
+        # 连续 3 次 U 依次倒序吐回 #2 -> #1 -> #0
+        QTest.keyClick(tab.canvas, Qt.Key.Key_U)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, True]
+        QTest.keyClick(tab.canvas, Qt.Key.Key_U)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, True, True]
+        QTest.keyClick(tab.canvas, Qt.Key.Key_U)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, True, True]
+        assert tab._hidden_box_order == []
+        assert tab.seq_show_box_btn.isEnabled() is False
+
+        # 2) 指定选中中间框 #1 按 V 后，再按 V 自动顺延隐藏 #2、回绕隐藏 #0，按 U 倒序恢复 #0 -> #2 -> #1
+        tab.canvas.select_box(1, emit_signal=True)
+        QTest.keyClick(tab.canvas, Qt.Key.Key_V)
+        qt_app.processEvents()
+        assert tab.canvas.selected_index() == -1
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, False, True]
+        QTest.keyClick(tab.canvas, Qt.Key.Key_V)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, False, False]
+        QTest.keyClick(tab.canvas, Qt.Key.Key_V)
+        qt_app.processEvents()
+        assert tab._hidden_box_order == [1, 2, 0]
+        QTest.keyClick(tab.canvas, Qt.Key.Key_U)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, False, False]
+        tab.show_all_boxes_btn.click()
+        qt_app.processEvents()
+        assert all(tab.canvas.is_box_visible(i) for i in range(3))
+
+        # 3) Ctrl+H 一键全隐后按 U 按 #0 -> #1 -> #2 顺次恢复，再全隐后 Ctrl+H 一键全显
+        QTest.keyClick(tab.canvas, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, False]
+        QTest.keyClick(tab.canvas, Qt.Key.Key_U)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, False, False]
+        QTest.keyClick(tab.canvas, Qt.Key.Key_U)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, True, False]
+        # 仍有可见框时 Ctrl+H 全隐，全隐后再按 Ctrl+H 一键全显
+        QTest.keyClick(tab.canvas, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, False]
+        QTest.keyClick(tab.canvas, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, True, True]
+
+        # 输入框获得焦点时 Ctrl+H / V / U 不误触工作台显隐
+        tab.new_class_edit.setFocus()
+        qt_app.processEvents()
+        QTest.keyClick(tab.new_class_edit, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
+        QTest.keyClick(tab.new_class_edit, Qt.Key.Key_V)
+        qt_app.processEvents()
+        assert all(tab.canvas.is_box_visible(i) for i in range(3))
+        tab.canvas.setFocus()
+        qt_app.processEvents()
+
+        # 4) 右侧目标框列表复选框直接勾选/取消勾选，且与隐藏栈完全联动
+        tab.shape_list.item(2).setCheckState(Qt.CheckState.Unchecked)
+        qt_app.processEvents()
+        assert tab.canvas.is_box_visible(2) is False
+        assert tab._hidden_box_order == [2]
+        assert tab._dirty is False
+        tab.shape_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+        qt_app.processEvents()
+        assert tab._hidden_box_order == [2, 0]
+        # 直接勾选恢复 #2 后，隐藏栈只剩 #0，按 U 精准恢复 #0
+        tab.shape_list.item(2).setCheckState(Qt.CheckState.Checked)
+        qt_app.processEvents()
+        assert tab.canvas.is_box_visible(2) is True
+        assert tab._hidden_box_order == [0]
+        QTest.keyClick(tab.canvas, Qt.Key.Key_U)
+        qt_app.processEvents()
+        assert all(tab.canvas.is_box_visible(i) for i in range(3))
+
+        # 5) 逐框单显（Solo 巡检）：[ / ] 与 Tab 顺序巡检，Esc 还原进入前显隐态
+        tab.shape_list.item(2).setCheckState(Qt.CheckState.Unchecked)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, True, False]
+
+        tab.canvas.select_box(-1, emit_signal=True)
+        QTest.keyClick(tab.canvas, Qt.Key.Key_BracketRight)
+        qt_app.processEvents()
+        assert tab.solo_inspect_btn.isChecked() is True
+        assert tab._solo_inspect_index == 0
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, False, False]
+        assert "单显1/3" in tab.obj_title_label.text()
+
+        QTest.keyClick(tab.canvas, Qt.Key.Key_BracketRight)
+        qt_app.processEvents()
+        assert tab._solo_inspect_index == 1
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, True, False]
+
+        # 单显巡检下 Tab 同样步进到下一个框，[ 返回上一个框
+        tab._cycle_selected_box(reverse=False)
+        qt_app.processEvents()
+        assert tab._solo_inspect_index == 2
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, True]
+
+        QTest.keyClick(tab.canvas, Qt.Key.Key_BracketLeft)
+        qt_app.processEvents()
+        assert tab._solo_inspect_index == 1
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, True, False]
+
+        # Esc 退出巡检并精准还原进入前的显隐态（#2 维持隐藏）
+        QTest.keyClick(tab.canvas, Qt.Key.Key_Escape)
+        qt_app.processEvents()
+        assert tab._solo_inspect_index is None
+        assert tab.solo_inspect_btn.isChecked() is False
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, True, False]
+
+        # 6) 单显巡检中删除当前独显框自动续接下一框；Ctrl+H 直接退出单显并全显
+        tab.solo_inspect_btn.click()
+        qt_app.processEvents()
+        assert tab._solo_inspect_index == 1
+        tab._delete_selected_box()
+        qt_app.processEvents()
+        assert len(tab._doc.boxes) == 2
+        assert tab._solo_inspect_index == 1  # 原 #2 移位到索引 1 并继续独显
+        assert [tab.canvas.is_box_visible(i) for i in range(2)] == [False, True]
+        QTest.keyClick(tab.canvas, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
+        qt_app.processEvents()
+        assert tab._solo_inspect_index is None
+        assert [tab.canvas.is_box_visible(i) for i in range(2)] == [True, True]
+        tab._undo()
+        tab._dirty = False
+
+        # 7) 切图自动重置单框隐藏栈与单显状态
+        tab.solo_inspect_btn.click()
+        qt_app.processEvents()
+        assert tab._solo_inspect_index is not None
+        tab.open_next_image()
+        qt_app.processEvents()
+        assert tab._doc is not None and tab._doc.image_path == f1.resolve()
+        assert tab._solo_inspect_index is None
+        assert tab._hidden_box_order == []
+        assert all(tab.canvas.is_box_visible(i) for i in range(2))
+    finally:
+        assert win.labeling_tab.prepare_for_close() is True
+        win.close()
