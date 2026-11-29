@@ -280,6 +280,60 @@ class _ClickableFooterLabel(_CompactFooterLabel):
         super().mousePressEvent(event)
 
 
+class _SegmentedProgressBar(QProgressBar):
+    """支持「已完成（绿）/ 待复核（琥珀黄）/ 未标注（灰底）」三段语义着色的细长进度条。
+
+    接口兼容：
+        继承原生 `QProgressBar`，完整保留 `setRange` / `setValue` / `value()` / `maximum()` 语义；
+        通过 `set_segments(done, review, total)` 驱动视觉分段比例。
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._seg_done: int = 0
+        self._seg_review: int = 0
+        self._seg_total: int = 0
+        self.setTextVisible(False)
+        self.setFixedHeight(6)
+
+    def set_segments(self, done: int, review: int, total: int) -> None:
+        """更新进度条分段数量并同步原生 `range` 与 `value`（供外部进度读取兼容）。"""
+        self._seg_total = max(0, int(total))
+        self._seg_done = max(0, min(self._seg_total, int(done)))
+        self._seg_review = max(0, min(self._seg_total - self._seg_done, int(review)))
+        self.setRange(0, max(1, self._seg_total))
+        self.setValue(self._seg_done if self._seg_total > 0 else 0)
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect())
+        if rect.width() <= 0 or rect.height() <= 0:
+            painter.end()
+            return
+        radius = rect.height() / 2.0
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, radius, radius)
+        painter.setClipPath(clip)
+        painter.setPen(Qt.PenStyle.NoPen)
+
+        # 未标注底轨
+        painter.fillRect(rect, QColor("#e5e9ef"))
+        if self._seg_total > 0:
+            w = rect.width()
+            done_w = w * (self._seg_done / float(self._seg_total))
+            rev_w = w * (self._seg_review / float(self._seg_total))
+            if done_w > 0.0:
+                painter.fillRect(QRectF(rect.left(), rect.top(), done_w, rect.height()), QColor("#2da44e"))
+            if rev_w > 0.0:
+                painter.fillRect(
+                    QRectF(rect.left() + done_w, rect.top(), rev_w, rect.height()),
+                    QColor("#d4a72c"),
+                )
+        painter.end()
+
+
 def _make_color_icon(rgb: tuple[int, int, int], size: int = 12) -> QIcon:
     """绘制用于类别/框列表项的圆角色块图标。"""
     pix = QPixmap(size, size)
@@ -1619,7 +1673,16 @@ class LabelingStudioTab(QWidget):
         self.mode_badge_label = _ClickableFooterLabel("模式: 编辑", min_width=44)
         self.mode_badge_label.setToolTip("点击快速切换交互模式（编辑 E / 画框 R / 点选 Q / 抓手 H）")
         self.mode_badge_label.setStyleSheet("border: none; color: #0969da; font-weight: 600; font-size: 11px;")
+        self.footer_progress_label = _ClickableFooterLabel("", min_width=0)
+        self.footer_progress_label.setTextFormat(Qt.TextFormat.RichText)
+        self.footer_progress_label.setStyleSheet(
+            "border: none; border-left: 1px solid #d0d7de; border-right: 1px solid #d0d7de; "
+            "padding: 0px 6px; color: #57606a; font-size: 11px;"
+        )
+        self.footer_progress_label.setToolTip("目录标注总进度（点击展开右侧图片列表面板）")
+        self.footer_progress_label.setVisible(False)
         self.img_info_label = _CompactFooterLabel("分辨率: -", min_width=0)
+        self.img_info_label.setTextFormat(Qt.TextFormat.RichText)
         self.cursor_info_label = _CompactFooterLabel("坐标: -", min_width=0)
         self.hint_info_label = _ElidedStatusLabel(
             "滚轮缩放 · 拖空白/右键/空格平移 · V隐/U显 · F9侧栏 · F11专注 · ?快捷键",
@@ -1757,6 +1820,7 @@ class LabelingStudioTab(QWidget):
             zb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         f_lay.addWidget(self.mode_badge_label)
+        f_lay.addWidget(self.footer_progress_label)
         f_lay.addWidget(self.img_info_label)
         f_lay.addWidget(self.cursor_info_label)
         f_lay.addWidget(self.hint_info_label, 1)
@@ -2180,29 +2244,86 @@ class LabelingStudioTab(QWidget):
         filter_row.addWidget(self.status_filter_combo)
         file_lay.addLayout(filter_row)
 
-        # 进度统计独占整行 + 进度条，跳页与「下未标」独立一行，避免窄抽屉下待核/未标数字被截断遮挡
-        self.progress_summary_label = _ElidedStatusLabel("尚未打开目录", min_width=60)
-        self.progress_summary_label.setStyleSheet("border: none; color: #57606a; font-size: 11px;")
-        file_lay.addWidget(self.progress_summary_label)
-
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setFixedHeight(4)
-        self.progress_bar.setTextVisible(False)
-        self.progress_bar.setRange(0, 1)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setStyleSheet(
-            "QProgressBar { border: none; border-radius: 2px; background-color: #eaeef2; }"
-            "QProgressBar::chunk { background-color: #2da44e; border-radius: 2px; }"
+        # 紧凑语义进度看板：醒目完成率 + 已标/总图/总框数 + 三段语义进度条 + 可点击筛选的彩色状态徽标
+        self.progress_card = QFrame()
+        self.progress_card.setObjectName("progressSummaryCard")
+        self.progress_card.setStyleSheet(
+            "QFrame#progressSummaryCard { background-color: #f6f8fa; border: 1px solid #d8dee4; border-radius: 5px; }"
+            "QFrame#progressSummaryCard QLabel { border: none; background: transparent; }"
+            "QPushButton[statPill='labeled'] { background-color: #dafbe1; border: 1px solid #aceebb; border-radius: 9px; color: #116329; padding: 1px 6px; font-size: 11px; font-weight: 600; min-height: 16px; min-width: 0px; }"
+            "QPushButton[statPill='labeled']:hover { background-color: #c6f6d5; border-color: #4ac26b; }"
+            "QPushButton[statPill='labeled']:checked { border: 1.5px solid #1a7f37; background-color: #b7f2c7; }"
+            "QPushButton[statPill='review'] { background-color: #fff8c5; border: 1px solid #ecd06f; border-radius: 9px; color: #7d4e00; padding: 1px 6px; font-size: 11px; font-weight: 600; min-height: 16px; min-width: 0px; }"
+            "QPushButton[statPill='review']:hover { background-color: #fae17d; border-color: #d4a72c; }"
+            "QPushButton[statPill='review']:checked { border: 1.5px solid #9a6700; background-color: #fae17d; }"
+            "QPushButton[statPill='unlabeled'] { background-color: #eaeef2; border: 1px solid #d0d7de; border-radius: 9px; color: #24292f; padding: 1px 6px; font-size: 11px; font-weight: 600; min-height: 16px; min-width: 0px; }"
+            "QPushButton[statPill='unlabeled']:hover { background-color: #dfe5ec; border-color: #8c959f; }"
+            "QPushButton[statPill='unlabeled']:checked { border: 1.5px solid #57606a; background-color: #d8dee4; }"
+            "QPushButton[statPill='empty'] { background-color: #ddf4ff; border: 1px solid #80ccff; border-radius: 9px; color: #0550ae; padding: 1px 6px; font-size: 11px; font-weight: 600; min-height: 16px; min-width: 0px; }"
+            "QPushButton[statPill='empty']:hover { background-color: #b6e3ff; border-color: #54aeff; }"
+            "QPushButton[statPill='empty']:checked { border: 1.5px solid #0969da; background-color: #b6e3ff; }"
+            "QPushButton[statPill='issue'] { background-color: #ffebe9; border: 1px solid #ffaba8; border-radius: 9px; color: #cf222e; padding: 1px 6px; font-size: 11px; font-weight: 600; min-height: 16px; min-width: 0px; }"
+            "QPushButton[statPill='issue']:hover { background-color: #ffd7d5; border-color: #ff8182; }"
+            "QPushButton[statPill='issue']:checked { border: 1.5px solid #cf222e; background-color: #ffd7d5; }"
         )
-        file_lay.addWidget(self.progress_bar)
+        pcard_lay = QVBoxLayout(self.progress_card)
+        pcard_lay.setContentsMargins(7, 5, 7, 5)
+        pcard_lay.setSpacing(4)
+
+        pcard_top = QHBoxLayout()
+        pcard_top.setContentsMargins(0, 0, 0, 0)
+        pcard_top.setSpacing(4)
+        self.progress_percent_label = _CompactFooterLabel("尚未打开目录", min_width=40)
+        self.progress_percent_label.setTextFormat(Qt.TextFormat.RichText)
+        self.progress_percent_label.setStyleSheet("color: #57606a; font-size: 11px;")
+        self.progress_summary_label = _CompactFooterLabel("", min_width=24)
+        self.progress_summary_label.setTextFormat(Qt.TextFormat.RichText)
+        self.progress_summary_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.progress_summary_label.setStyleSheet("color: #57606a; font-size: 11px;")
+        pcard_top.addWidget(self.progress_percent_label)
+        pcard_top.addStretch(1)
+        pcard_top.addWidget(self.progress_summary_label)
+        pcard_lay.addLayout(pcard_top)
+
+        self.progress_bar = _SegmentedProgressBar()
+        self.progress_bar.set_segments(0, 0, 0)
+        pcard_lay.addWidget(self.progress_bar)
+
+        # 状态计数小药丸区（自动按最多每行 3 项折行，点击一键按该状态筛选，再点恢复「全部」）
+        self.status_pills_widget = QWidget()
+        self._status_pills_lay = QGridLayout(self.status_pills_widget)
+        self._status_pills_lay.setContentsMargins(0, 1, 0, 0)
+        self._status_pills_lay.setHorizontalSpacing(4)
+        self._status_pills_lay.setVerticalSpacing(3)
+        self.status_pill_buttons: dict[str, QPushButton] = {}
+        for pill_key, pill_tip in (
+            ("labeled", "点击筛选「已标注」图片（再次点击恢复全部）"),
+            ("review", "点击筛选「待复核」图片（再次点击恢复全部）"),
+            ("unlabeled", "点击筛选「未标注」图片（再次点击恢复全部）"),
+            ("empty", "点击筛选「空图 (0框)」负样本（再次点击恢复全部）"),
+            ("issue", "点击筛选「待确认问题」图片（再次点击恢复全部）"),
+        ):
+            pbtn = QPushButton(self.status_pills_widget)
+            pbtn.setProperty("statPill", pill_key)
+            pbtn.setCheckable(True)
+            pbtn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            pbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            pbtn.setToolTip(pill_tip)
+            pbtn.setVisible(False)
+            pbtn.clicked.connect(lambda _c=False, k=pill_key: self._on_status_pill_clicked(k))
+            self.status_pill_buttons[pill_key] = pbtn
+        self.status_pills_widget.setVisible(False)
+        pcard_lay.addWidget(self.status_pills_widget)
+        file_lay.addWidget(self.progress_card)
 
         jump_row = QHBoxLayout()
         jump_row.setSpacing(4)
-        self.progress_percent_label = _CompactFooterLabel("", min_width=32)
-        self.progress_percent_label.setSizePolicy(
+        self.current_pos_label = _CompactFooterLabel("", min_width=32)
+        self.current_pos_label.setTextFormat(Qt.TextFormat.RichText)
+        self.current_pos_label.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
-        self.progress_percent_label.setStyleSheet("border: none; color: #57606a; font-size: 11px;")
+        self.current_pos_label.setStyleSheet("border: none; color: #57606a; font-size: 11px;")
         self.jump_index_edit = QLineEdit()
         self.jump_index_edit.setFixedWidth(54)
         self.jump_index_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -2214,7 +2335,7 @@ class LabelingStudioTab(QWidget):
         self.next_unlabeled_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.next_unlabeled_btn.setToolTip("跳转到下一张未标注或待复核图片（支持循环查找）")
         self.next_unlabeled_btn.setStyleSheet("padding: 2px 7px; font-size: 11px;")
-        jump_row.addWidget(self.progress_percent_label, 1)
+        jump_row.addWidget(self.current_pos_label, 1)
         jump_row.addWidget(self.jump_index_edit)
         jump_row.addWidget(self.next_unlabeled_btn)
         file_lay.addLayout(jump_row)
@@ -2349,6 +2470,9 @@ class LabelingStudioTab(QWidget):
 
         self.focus_class_btn.clicked.connect(lambda: self._show_active_class_menu(self.focus_class_btn))
         self.mode_badge_label.clicked.connect(self._show_mode_picker_menu)
+        self.footer_progress_label.clicked.connect(
+            lambda: self.activate_sidebar_tab("files", expand=True)
+        )
         self.focus_mode_btn.clicked.connect(self.toggle_focus_mode)
         self.focus_exit_btn.clicked.connect(lambda: self.set_focus_mode(False))
         self.rail_exit_focus_btn.clicked.connect(lambda: self.set_focus_mode(False))
@@ -2542,6 +2666,7 @@ class LabelingStudioTab(QWidget):
         finally:
             self.focus_mode_btn.blockSignals(False)
         self.focus_mode_changed.emit(target)
+        self._refresh_progress_summary()
         QTimer.singleShot(0, self._focus_canvas_if_ready)
 
     def toggle_focus_mode(self) -> None:
@@ -3823,40 +3948,144 @@ class LabelingStudioTab(QWidget):
                 break
         self._refresh_progress_summary()
 
+    def _on_status_pill_clicked(self, status_key: str) -> None:
+        """点击进度卡上的彩色状态药丸：切换至对应状态筛选，再次点击当前已激活项恢复「全部」。"""
+        cur_filter = str(self.status_filter_combo.currentData() or "all")
+        target_filter = "all" if cur_filter == status_key else status_key
+        idx = self.status_filter_combo.findData(target_filter)
+        if idx >= 0:
+            self.status_filter_combo.setCurrentIndex(idx)
+
+    def _compute_total_boxes_count(self) -> int:
+        """统计当前目录全部标注框总数（含当前图内存态未落盘改动，供进度卡实时显示）。"""
+        total_boxes = sum(int(s.box_count) for s in self._status_map.values())
+        if self._doc is not None:
+            cur_resolved = self._doc.image_path.resolve()
+            summary = self._status_map.get(cur_resolved)
+            if summary is not None:
+                total_boxes += len(self._doc.boxes) - int(summary.box_count)
+            else:
+                total_boxes += len(self._doc.boxes)
+        return max(0, total_boxes)
+
     def _refresh_progress_summary(self) -> None:
         total = len(self._all_images)
         if total == 0:
-            self.progress_summary_label.setText(
-                "当前目录无图片" if self._current_dir else "尚未打开目录"
-            )
-            self.progress_percent_label.setText("")
-            self.progress_bar.setRange(0, 1)
-            self.progress_bar.setValue(0)
+            empty_msg = "当前目录无图片" if self._current_dir else "尚未打开目录"
+            self.progress_percent_label.setText(empty_msg)
+            self.progress_summary_label.setText("")
+            self.current_pos_label.setText("")
+            self.progress_bar.set_segments(0, 0, 0)
             self.progress_bar.setToolTip("")
+            self.progress_card.setToolTip("")
+            self.status_pills_widget.setVisible(False)
+            for pbtn in self.status_pill_buttons.values():
+                pbtn.setVisible(False)
+                pbtn.setChecked(False)
+            self.footer_progress_label.setVisible(False)
+            self.footer_progress_label.setText("")
             self._refresh_side_rail_badges()
             return
+
         labeled = sum(1 for s in self._status_map.values() if s.status_key == "labeled")
         empty = sum(1 for s in self._status_map.values() if s.status_key == "empty")
         review = sum(1 for s in self._status_map.values() if s.status_key == "review")
-        unlabeled = total - labeled - empty - review
+        issue_cnt = sum(1 for s in self._status_map.values() if s.has_issue)
+        unlabeled = max(0, total - labeled - empty - review)
         done_count = labeled + empty
-        self.progress_bar.setRange(0, total)
-        self.progress_bar.setValue(done_count)
+        total_boxes = self._compute_total_boxes_count()
         pct = int(round(done_count * 100.0 / total))
-        self.progress_bar.setToolTip(f"标注完成度：{done_count}/{total} ({pct}%)")
 
+        self.progress_bar.set_segments(done_count, review, total)
+        detail_tip = (
+            f"目录进度：{done_count}/{total} 张已完成（{pct}%），累计 {total_boxes} 个标注框\n"
+            f"已标 {labeled} · 空图 {empty} · 待复核 {review} · 未标注 {unlabeled}"
+            + (f" · 待确认问题 {issue_cnt}" if issue_cnt else "")
+        )
+        self.progress_bar.setToolTip(detail_tip)
+        self.progress_card.setToolTip(detail_tip)
+
+        # 1) 进度卡顶行：大号加粗百分比 + 已完成/总图与累计框数
+        pct_color = "#1a7f37" if pct > 0 else "#57606a"
+        self.progress_percent_label.setText(
+            f"<span style='color:#57606a;font-size:11px;'>完成 </span>"
+            f"<span style='color:{pct_color};font-size:13px;font-weight:700;'>{pct}%</span>"
+        )
+        self.progress_summary_label.setText(
+            f"<span style='color:#24292f;font-size:12px;font-weight:700;'>{done_count}</span>"
+            f"<span style='color:#57606a;font-size:11px;'>/{total}张 · </span>"
+            f"<span style='color:#0550ae;font-size:11px;font-weight:700;'>{total_boxes}</span>"
+            f"<span style='color:#57606a;font-size:11px;'>框</span>"
+        )
+
+        # 2) 彩色可点击状态小药丸（非零项或当前正筛选的项才展示，最多每行 3 项自动整齐折行）
+        cur_filter = str(self.status_filter_combo.currentData() or "all")
+        pill_specs: tuple[tuple[str, str, int], ...] = (
+            ("labeled", "已标", labeled),
+            ("review", "待核", review),
+            ("unlabeled", "未标", unlabeled),
+            ("empty", "空", empty),
+            ("issue", "问题", issue_cnt),
+        )
+        while self._status_pills_lay.count():
+            item = self._status_pills_lay.takeAt(0)
+            if item is None:
+                break
+        visible_pills: list[QPushButton] = []
+        for pkey, plabel, pcnt in pill_specs:
+            pbtn = self.status_pill_buttons[pkey]
+            show_pill = pkey == "labeled" or pcnt > 0 or cur_filter == pkey
+            pbtn.setText(f"{plabel} {pcnt}")
+            pbtn.setChecked(cur_filter == pkey)
+            if show_pill:
+                visible_pills.append(pbtn)
+            else:
+                pbtn.setVisible(False)
+        if visible_pills:
+            cols = 3
+            for idx, pbtn in enumerate(visible_pills):
+                self._status_pills_lay.addWidget(pbtn, idx // cols, idx % cols)
+                pbtn.setVisible(True)
+            self.status_pills_widget.setVisible(True)
+        else:
+            self.status_pills_widget.setVisible(False)
+
+        # 3) 跳转行左侧当前序号指示（清晰加粗当前序数）
         pos = self.file_list.currentRow() + 1 if self.file_list.currentRow() >= 0 else 0
         shown = len(self._filtered_images)
-        parts = [f"{pos}/{shown}" if shown == total else f"筛 {pos}/{shown} (共{total})"]
-        parts.append(f"已标 {labeled}")
-        if empty:
-            parts.append(f"空 {empty}")
-        if review:
-            parts.append(f"待核 {review}")
-        if unlabeled:
-            parts.append(f"未标 {unlabeled}")
-        self.progress_summary_label.setText(" · ".join(parts))
-        self.progress_percent_label.setText(f"完成 {pct}% ({done_count}/{total})")
+        if shown == total:
+            self.current_pos_label.setText(
+                f"第 <span style='color:#24292f;font-weight:700;'>{pos}</span> / {total} 张"
+            )
+        else:
+            self.current_pos_label.setText(
+                f"筛 <span style='color:#0550ae;font-weight:700;'>{pos}</span>/{shown} (共{total})"
+            )
+
+        # 4) 底栏常驻总进度徽章（收起侧栏 / 切至目标框或类别页签 / 专注模式下随时一眼可见）
+        done_html = (
+            f"已标 <span style='color:#1a7f37;font-weight:700;'>{done_count}</span>"
+            f"<span style='color:#57606a;'>/{total}</span>"
+            f" <span style='color:{pct_color};font-weight:700;'>({pct}%)</span>"
+        )
+        extra_tail = ""
+        if review > 0:
+            extra_tail = f" · <span style='color:#9a6700;font-weight:700;'>待核 {review}</span>"
+        elif unlabeled > 0:
+            extra_tail = f" · <span style='color:#24292f;font-weight:600;'>未标 {unlabeled}</span>"
+        if self._focus_mode:
+            self.footer_progress_label.setText(f"{done_html}{extra_tail}")
+        else:
+            self.footer_progress_label.setText(
+                f"图 <span style='color:#24292f;font-weight:700;'>{pos}</span>/{shown} · "
+                f"{done_html}{extra_tail}"
+            )
+        self.footer_progress_label.setToolTip(detail_tip + "\n（点击展开右侧图片列表面板）")
+        self.footer_progress_label.setVisible(True)
+
+        self.rail_files_btn.setToolTip(
+            f"图片列表与进度面板 (Alt+3 / Ctrl+F 搜图)\n{detail_tip}"
+        )
         self._refresh_side_rail_badges()
 
     def _refresh_review_banner(self) -> None:
@@ -4116,9 +4345,14 @@ class LabelingStudioTab(QWidget):
             return
         dirty_mark = " *" if self._dirty else ""
         self.status_label.setText(f"{self._doc.image_path}{dirty_mark}")
+        box_cnt = len(self._doc.boxes)
+        box_color = "#0550ae" if box_cnt > 0 else "#8c959f"
         self.img_info_label.setText(
-            f"分辨率: {self._doc.image_width}×{self._doc.image_height} · 目标: {len(self._doc.boxes)}"
+            f"{self._doc.image_width}×{self._doc.image_height} · "
+            f"目标 <span style='color:{box_color};font-weight:700;'>{box_cnt}</span>"
         )
+        if self._all_images:
+            self._refresh_progress_summary()
         if self._dirty:
             self.save_state_label.setText("未保存*")
             self.save_state_label.setStyleSheet("border: none; color: #cf222e; font-weight: 600; font-size: 11px;")

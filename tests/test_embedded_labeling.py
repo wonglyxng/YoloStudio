@@ -4714,12 +4714,33 @@ def test_workbench_canvas_maximization_dockable_sidebar_and_focus_mode(
         assert tab.open_directory(frames_dir) is True
         qt_app.processEvents()
 
-        # 打开目录后「打开目录」切换已开目录强调态；专注底栏类别按钮与右缘计数竖轨实时同步；进度与跳转分两行不遮挡
+        # 打开目录后「打开目录」切换已开目录强调态；专注底栏类别按钮与右缘计数竖轨实时同步；进度卡与底栏总进度醒目展示
         assert tab.open_dir_btn.property("hasDir") is True
         assert "player" in tab.focus_class_btn.toolTip()
         assert not tab.focus_class_btn.icon().isNull()
         assert "完成" in tab.progress_percent_label.text()
+        assert "50%" in tab.progress_percent_label.text()
+        assert "1" in tab.progress_summary_label.text() and "/2张" in tab.progress_summary_label.text()
+        assert "2" in tab.progress_summary_label.text() and "框" in tab.progress_summary_label.text()
         assert tab.progress_summary_label.geometry().bottom() < tab.jump_index_edit.geometry().top()
+        assert tab.footer_progress_label.isVisible() is True
+        assert "50%" in tab.footer_progress_label.text()
+        assert "已标" in tab.footer_progress_label.text()
+
+        # 点击彩色状态药丸一键筛选「未标注」，再点一次恢复「全部」，与上方下拉框双向联动
+        assert tab.status_pill_buttons["labeled"].isVisible() is True
+        assert tab.status_pill_buttons["unlabeled"].isVisible() is True
+        tab.status_pill_buttons["unlabeled"].click()
+        qt_app.processEvents()
+        assert tab.status_filter_combo.currentData() == "unlabeled"
+        assert tab.status_pill_buttons["unlabeled"].isChecked() is True
+        assert tab.file_list.count() == 1
+        tab.status_pill_buttons["unlabeled"].click()
+        qt_app.processEvents()
+        assert tab.status_filter_combo.currentData() == "all"
+        assert tab.status_pill_buttons["unlabeled"].isChecked() is False
+        assert tab.file_list.count() == 2
+
         assert "类\n2" == tab.rail_classes_btn.text()
         assert "框\n2" == tab.rail_objects_btn.text()
         assert "图\n1" == tab.rail_files_btn.text()
