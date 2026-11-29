@@ -186,6 +186,9 @@ def test_switching_next_image_with_long_path_does_not_resize_mainwindow(
         assert win.labeling_tab.status_label.minimumSizeHint().width() == 80
 
         win.tabs.setCurrentIndex(1)
+        qt_app.processEvents()
+        wb_min_w = win.minimumSizeHint().width()
+        assert wb_min_w <= initial_min_w
         assert win.labeling_tab.open_directory(deep_dir) is True
         qt_app.processEvents()
         size_after_first = win.size()
@@ -196,7 +199,7 @@ def test_switching_next_image_with_long_path_does_not_resize_mainwindow(
 
         # 切换到超长路径的第二张大图后，主窗口尺寸与最小宽度保持不变，且全文保存在 full_text/toolTip 中
         assert win.size() == initial_size
-        assert win.minimumSizeHint().width() == initial_min_w
+        assert win.minimumSizeHint().width() == wb_min_w
         assert long_name in win.labeling_tab.status_label.full_text()
         assert long_name in win.labeling_tab.status_label.toolTip()
     finally:
@@ -1687,9 +1690,13 @@ def test_workbench_two_column_layout_file_list_jump_class_mgmt_and_hud(
         win.tabs.setCurrentWidget(tab)
         qt_app.processEvents()
 
-        # 1) 两栏主布局 + 右栏三段垂直分割 + 原底栏缩放控制条完整保留 + 未选框时详情卡隐藏
+        # 1) 两栏主布局 + 右栏默认单页聚焦（可一键切换三段垂直分割） + 底栏缩放控制条完整保留 + 未选框时详情卡隐藏
         assert tab.main_splitter.count() == 2
+        assert tab.sidebar_mode() == "tabbed"
+        assert tab.active_sidebar_tab() == "files"
+        tab.set_sidebar_mode("split", persist=False)
         assert tab.right_splitter.count() == 3
+        tab.set_sidebar_mode("tabbed", persist=False)
         assert win.minimumSizeHint().width() <= 1380
         assert tab.fit_btn.isVisible() is True
         assert tab.zoom_100_btn.isVisible() is True
@@ -1771,8 +1778,10 @@ def test_annotation_canvas_hidpi_physical_zoom_and_anchor(
         canvas.set_image(pix, 1368, 800)
         qt_app.processEvents()
 
-        # 1) 策略 A：适应窗口尽量填满逻辑画布，并如实显示物理缩放倍率 (~110%)
-        expected_logical_fit = (canvas.viewport().width() - 24) / 1368.0
+        # 1) 策略 A：适应窗口尽量填满逻辑画布，并如实显示物理缩放倍率 (~111%)
+        expected_logical_fit = (
+            canvas.viewport().width() - AnnotationCanvasView.FIT_MARGIN_PX
+        ) / 1368.0
         assert canvas._logical_scale() == pytest.approx(expected_logical_fit, abs=0.01)
         assert canvas.zoom_factor() == pytest.approx(expected_logical_fit * 1.5, abs=0.02)
         assert canvas.zoom_factor() > 1.0
@@ -3398,6 +3407,9 @@ def test_workbench_box_hide_lock_class_visibility_and_solo(
         assert tab.canvas.is_box_visible(1) is False
         assert tab.canvas._hit_test_box(QPointF(80.0, 80.0)) == 0  # 穿透命中 hero
         assert "[隐]" in tab.shape_list.item(1).text()
+        assert tab.show_all_boxes_btn.isHidden() is False
+        tab.activate_sidebar_tab("objects", expand=True, persist=False)
+        qt_app.processEvents()
         assert tab.show_all_boxes_btn.isVisible() is True
 
         # Tab 轮选自动跳过隐藏的索引 1（0 -> 2 -> 0）
@@ -3462,6 +3474,9 @@ def test_workbench_box_hide_lock_class_visibility_and_solo(
         assert tab.canvas.is_box_visible(0) is True
         assert tab.canvas.is_box_visible(1) is False
         assert tab.canvas.is_box_visible(2) is False
+        assert tab.show_all_classes_btn.isHidden() is False
+        tab.activate_sidebar_tab("classes", expand=True, persist=False)
+        qt_app.processEvents()
         assert tab.show_all_classes_btn.isVisible() is True
 
         tab.open_next_image()
@@ -3697,6 +3712,8 @@ def test_workbench_onion_skin_confidence_filter_and_multi_select_batch_ops(
         qt_app.processEvents()
 
         # f0 无带分框 -> 置信度过滤条默认隐藏，且无上一帧洋葱皮
+        tab.activate_sidebar_tab("objects", expand=True, persist=False)
+        qt_app.processEvents()
         assert tab.conf_filter_bar.isVisible() is False
 
         # 切到 f1：含 3 个带分框 + 1 个人工框 -> 置信度过滤条自动出现
@@ -4625,6 +4642,206 @@ def test_draw_box_auto_return_to_edit_mode_and_continuous_setting(
     try:
         assert win2.settings_store.preferences.workbench_exit_draw_after_box is False
         assert win2.labeling_tab._exit_draw_after_box is False
+    finally:
+        assert win2.labeling_tab.prepare_for_close() is True
+        win2.close()
+
+
+def test_workbench_canvas_maximization_dockable_sidebar_and_focus_mode(
+    qt_app: QApplication, tmp_path: Path
+) -> None:
+    """验证画布最大化重设计：全出血边距、双态可折叠右侧检查器、顶栏类别胶囊、专注全画布模式与跨会话记忆。"""
+    from yolo_studio.gui.settings_dialog import PAGE_GENERAL, SettingsDialog
+    from yolo_studio.gui.shortcut_help_dialog import WORKBENCH_SHORTCUT_GROUPS
+
+    frames_dir = tmp_path / "max_canvas_frames"
+    f0 = frames_dir / "f0.png"
+    f1 = frames_dir / "f1.png"
+    _write_sample_frame(f0, size=(1368, 800))
+    _write_sample_frame(f1, size=(1368, 800))
+    f0.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "version": "2.5.4",
+                "flags": {},
+                "shapes": [
+                    {
+                        "label": "player",
+                        "points": [[120.0, 100.0], [260.0, 300.0]],
+                        "shape_type": "rectangle",
+                        "flags": {},
+                    },
+                    {
+                        "label": "monster",
+                        "points": [[400.0, 200.0], [560.0, 380.0]],
+                        "shape_type": "rectangle",
+                        "flags": {},
+                    },
+                ],
+                "imagePath": f0.name,
+                "imageHeight": 800,
+                "imageWidth": 1368,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    win = _make_window(tmp_path)
+    win.resize(1380, 860)
+    win.show()
+    QTest.qWaitForWindowExposed(win)
+    qt_app.processEvents()
+    try:
+        tab = win.labeling_tab
+
+        # 1) 切入第 2 页自动启用全出血窄边距，切离后恢复表单页 10 px 呼吸边距
+        m0 = win._central_layout.contentsMargins()
+        assert (m0.left(), m0.top(), m0.right(), m0.bottom()) == (10, 10, 10, 10)
+
+        win.tabs.setCurrentWidget(tab)
+        qt_app.processEvents()
+        m1 = win._central_layout.contentsMargins()
+        assert (m1.left(), m1.top(), m1.right(), m1.bottom()) == (2, 2, 2, 0)
+        assert win.tabs.property("workbenchEdge") is True
+
+        assert tab.open_directory(frames_dir) is True
+        qt_app.processEvents()
+
+        # 顶栏当前类别胶囊与右缘计数竖轨实时同步
+        assert "player" in tab.active_class_btn.toolTip()
+        assert not tab.active_class_btn.icon().isNull()
+        assert "类\n2" == tab.rail_classes_btn.text()
+        assert "框\n2" == tab.rail_objects_btn.text()
+        assert "图\n1" == tab.rail_files_btn.text()
+
+        # 2) 单页聚焦模式下切换目标框页签，列表独享完整抽屉高度；再点当前页签一键折叠侧栏，画布宽度显著增大
+        tab.rail_objects_btn.click()
+        qt_app.processEvents()
+        assert tab.active_sidebar_tab() == "objects"
+        assert tab.shape_list.isVisible() is True
+        assert tab.file_list.isVisible() is False
+        tabbed_shape_h = tab.shape_list.height()
+
+        w_expanded = tab.canvas.viewport().width()
+        zoom_expanded = tab.canvas.zoom_factor()
+
+        # 再次点击已激活的「框」竖轨按钮直接折叠抽屉
+        tab.rail_objects_btn.click()
+        qt_app.processEvents()
+        assert tab.is_sidebar_visible() is False
+        assert tab.side_drawer.isVisible() is False
+        assert tab.side_rail.isVisible() is True
+        w_collapsed = tab.canvas.viewport().width()
+        zoom_collapsed = tab.canvas.zoom_factor()
+        assert w_collapsed >= w_expanded + 200
+        assert zoom_collapsed > zoom_expanded
+
+        # 折叠态点击竖轨「类」立刻展开并切至类别清单；Ctrl+F 切至图片面板并聚焦搜索框
+        tab.rail_classes_btn.click()
+        qt_app.processEvents()
+        assert tab.is_sidebar_visible() is True
+        assert tab.active_sidebar_tab() == "classes"
+        assert tab.unique_label_list.isVisible() is True
+
+        tab._focus_file_search()
+        qt_app.processEvents()
+        assert tab.active_sidebar_tab() == "files"
+        assert tab.file_search.isVisible() is True
+        assert qt_app.focusWidget() is tab.file_search
+        tab.canvas.setFocus()
+        qt_app.processEvents()
+
+        # 3) 一键切换三段同屏分栏模式：三张卡片同时可见、数据零丢失，且单页聚焦时目标框列表明显更高
+        tab.rail_split_mode_btn.click()
+        qt_app.processEvents()
+        assert tab.sidebar_mode() == "split"
+        assert tab.right_splitter.count() == 3
+        assert tab.unique_label_list.isVisible() is True
+        assert tab.shape_list.isVisible() is True
+        assert tab.file_list.isVisible() is True
+        assert tab.shape_list.count() == 2
+        assert tabbed_shape_h > tab.shape_list.height() + 150
+
+        # 切回单页聚焦模式
+        tab.rail_split_mode_btn.click()
+        qt_app.processEvents()
+        assert tab.sidebar_mode() == "tabbed"
+
+        # 4) 专注全画布模式 (F11)：隐藏主标签栏与顶栏并收起右侧抽屉，画布高度与面积推至上限
+        h_normal = tab.canvas.viewport().height()
+        tab.toggle_focus_mode()
+        qt_app.processEvents()
+        assert tab.is_focus_mode() is True
+        assert win.tabs.tabBar().isVisible() is False
+        assert win._tab_corner.isVisible() is False
+        assert tab.toolbar_frame.isVisible() is False
+        assert tab.side_drawer.isVisible() is False
+        assert tab.focus_footer_bar.isVisible() is True
+        assert tab.rail_exit_focus_btn.isVisible() is True
+        assert tab.focus_progress_label.text() == "1/2"
+        mf = win._central_layout.contentsMargins()
+        assert (mf.left(), mf.top(), mf.right(), mf.bottom()) == (0, 0, 0, 0)
+        assert tab.canvas.viewport().height() >= h_normal + 50
+
+        # 专注模式下点右缘竖轨仍可临时展开面板，退出专注后完整还原顶栏、标签栏与侧栏展开态
+        tab.rail_objects_btn.click()
+        qt_app.processEvents()
+        assert tab.is_focus_mode() is True
+        assert tab.side_drawer.isVisible() is True
+
+        tab.focus_exit_btn.click()
+        qt_app.processEvents()
+        assert tab.is_focus_mode() is False
+        assert win.tabs.tabBar().isVisible() is True
+        assert win._tab_corner.isVisible() is True
+        assert tab.toolbar_frame.isVisible() is True
+        assert tab.side_drawer.isVisible() is True
+        assert tab.focus_footer_bar.isVisible() is False
+
+        # 专注模式下切离第 2 页时主窗口自动退出专注并恢复主标签栏与 10 px 边距
+        tab.set_focus_mode(True)
+        qt_app.processEvents()
+        win.tabs.setCurrentIndex(0)
+        qt_app.processEvents()
+        assert tab.is_focus_mode() is False
+        assert win.tabs.tabBar().isVisible() is True
+        m_back = win._central_layout.contentsMargins()
+        assert (m_back.left(), m_back.top(), m_back.right(), m_back.bottom()) == (10, 10, 10, 10)
+
+        # 5) 持久化侧栏折叠与分栏偏好，且打开全局设置弹窗确认保存时不冲掉工作台布局偏好
+        win.tabs.setCurrentWidget(tab)
+        tab.set_sidebar_mode("split", persist=True)
+        tab.set_sidebar_visible(False, persist=True)
+        qt_app.processEvents()
+
+        dlg = SettingsDialog(win.settings_store, tmp_path, initial_page=PAGE_GENERAL, parent=win)
+        try:
+            dlg.apply_changes()
+        finally:
+            dlg.close()
+        assert win.settings_store.preferences.workbench_sidebar_mode == "split"
+        assert win.settings_store.preferences.workbench_sidebar_visible is False
+
+        win.settings_store.save(win.settings, force=True)
+        win.settings.sync()
+
+        # 6) 快捷键速查清单包含新增画布空间快捷键
+        shortcut_keys = {k for _g, items in WORKBENCH_SHORTCUT_GROUPS for k, _d in items}
+        assert any("F9" in k for k in shortcut_keys)
+        assert any("F11" in k for k in shortcut_keys)
+        assert any("Alt+1" in k for k in shortcut_keys)
+        assert any("Ctrl+F" in k for k in shortcut_keys)
+    finally:
+        win.labeling_tab._dirty = False
+        assert win.labeling_tab.prepare_for_close() is True
+        win.close()
+
+    # 7) 重建窗口后侧栏折叠与分栏布局偏好自动还原
+    win2 = _make_window(tmp_path)
+    try:
+        assert win2.labeling_tab.sidebar_mode() == "split"
+        assert win2.labeling_tab.is_sidebar_visible() is False
     finally:
         assert win2.labeling_tab.prepare_for_close() is True
         win2.close()

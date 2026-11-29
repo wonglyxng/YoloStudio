@@ -296,6 +296,8 @@ class AnnotationCanvasView(QGraphicsView):
     HANDLE_DRAG_THRESHOLD_PX = 2.5
     PIXEL_SHARP_ZOOM = 2.0
     EDGE_SCROLL_MARGIN_PX = 28.0
+    # 适应窗口模式下的水平/垂直总留白像素（每边仅留 4 px 呼吸边，最大化画布图像利用率且不妨碍贴边角点拖拽）
+    FIT_MARGIN_PX = 8
     DEFAULT_ENHANCE_BRIGHTNESS = 14
     DEFAULT_ENHANCE_CONTRAST = 1.18
     DEFAULT_ENHANCE_GAMMA = 1.55
@@ -1211,8 +1213,8 @@ class AnnotationCanvasView(QGraphicsView):
         """计算适应窗口时的物理像素缩放倍率（策略 A：填满画布并如实反映物理倍率）。"""
         if self._image_width <= 0 or self._image_height <= 0:
             return 1.0
-        vw = max(1, self.viewport().width() - 24)
-        vh = max(1, self.viewport().height() - 24)
+        vw = max(1, self.viewport().width() - self.FIT_MARGIN_PX)
+        vh = max(1, self.viewport().height() - self.FIT_MARGIN_PX)
         logical_s = min(vw / float(self._image_width), vh / float(self._image_height))
         display_zoom = logical_s * self._display_dpr()
         return max(self.MIN_ZOOM, min(self.MAX_ZOOM, display_zoom))

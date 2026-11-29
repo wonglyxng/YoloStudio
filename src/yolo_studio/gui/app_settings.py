@@ -54,6 +54,27 @@ from yolo_studio.gui.annotation_canvas import (
 APP_SETTINGS_KEY = "app/global_settings_json"
 LEGACY_REVIEW_SETTINGS_KEY = "review_tab/state_json"
 
+# 标注工作台右侧检查器布局模式与页签键名（仅控制界面停靠布局，不影响任何标注文件协议）
+WORKBENCH_SIDEBAR_MODE_TABBED = "tabbed"
+WORKBENCH_SIDEBAR_MODE_SPLIT = "split"
+WORKBENCH_SIDEBAR_TABS: tuple[str, ...] = ("classes", "objects", "files")
+
+
+def normalize_workbench_sidebar_mode(value: object) -> str:
+    """规范化工作台右侧检查器布局模式（`tabbed` 单页聚焦 / `split` 三段同屏），未知值回退 `tabbed`。"""
+    key = str(value or "").strip().lower()
+    if key == WORKBENCH_SIDEBAR_MODE_SPLIT:
+        return WORKBENCH_SIDEBAR_MODE_SPLIT
+    return WORKBENCH_SIDEBAR_MODE_TABBED
+
+
+def normalize_workbench_sidebar_tab(value: object) -> str:
+    """规范化工作台右侧检查器当前页签键名（`classes` / `objects` / `files`），未知值回退 `files`。"""
+    key = str(value or "").strip().lower()
+    if key in WORKBENCH_SIDEBAR_TABS:
+        return key
+    return "files"
+
 _PROVIDER_DISPLAY_NAMES: dict[MllmProvider, str] = {
     MllmProvider.GEMINI: "Google Gemini",
     MllmProvider.OPENAI: "OpenAI 官方",
@@ -130,6 +151,10 @@ class AppPreferences:
     workbench_prompt_label_after_draw: bool = False
     # 类别自定义显示颜色映射（{类别名: "#rrggbb"}），不改动 .json 或 classes.txt 协议
     workbench_class_colors: dict[str, str] = field(default_factory=dict)
+    # 标注工作台右侧检查器展开状态、布局模式（tabbed 单页聚焦 / split 三段分栏）与当前页签（classes / objects / files）
+    workbench_sidebar_visible: bool = True
+    workbench_sidebar_mode: str = WORKBENCH_SIDEBAR_MODE_TABBED
+    workbench_sidebar_tab: str = "files"
     remember_last_dir: bool = True
     default_prefer_gpu: bool = True
 
@@ -320,6 +345,9 @@ class AppSettingsStore(QObject):
         )
         updated.workbench_prompt_label_after_draw = bool(updated.workbench_prompt_label_after_draw)
         updated.workbench_class_colors = normalize_custom_label_colors(updated.workbench_class_colors)
+        updated.workbench_sidebar_visible = bool(updated.workbench_sidebar_visible)
+        updated.workbench_sidebar_mode = normalize_workbench_sidebar_mode(updated.workbench_sidebar_mode)
+        updated.workbench_sidebar_tab = normalize_workbench_sidebar_tab(updated.workbench_sidebar_tab)
 
         llm_diff = (
             old.provider != updated.provider
@@ -348,6 +376,9 @@ class AppSettingsStore(QObject):
             or old.workbench_box_stroke_opacity != updated.workbench_box_stroke_opacity
             or old.workbench_prompt_label_after_draw != updated.workbench_prompt_label_after_draw
             or old.workbench_class_colors != updated.workbench_class_colors
+            or old.workbench_sidebar_visible != updated.workbench_sidebar_visible
+            or old.workbench_sidebar_mode != updated.workbench_sidebar_mode
+            or old.workbench_sidebar_tab != updated.workbench_sidebar_tab
             or old.remember_last_dir != updated.remember_last_dir
             or old.default_prefer_gpu != updated.default_prefer_gpu
         )
@@ -417,6 +448,9 @@ class AppSettingsStore(QObject):
             "workbench_box_stroke_opacity": int(p.workbench_box_stroke_opacity),
             "workbench_prompt_label_after_draw": bool(p.workbench_prompt_label_after_draw),
             "workbench_class_colors": dict(p.workbench_class_colors),
+            "workbench_sidebar_visible": bool(p.workbench_sidebar_visible),
+            "workbench_sidebar_mode": normalize_workbench_sidebar_mode(p.workbench_sidebar_mode),
+            "workbench_sidebar_tab": normalize_workbench_sidebar_tab(p.workbench_sidebar_tab),
             "remember_last_dir": bool(p.remember_last_dir),
             "default_prefer_gpu": bool(p.default_prefer_gpu),
         }
@@ -507,6 +541,16 @@ class AppSettingsStore(QObject):
                 prefs.workbench_prompt_label_after_draw = bool(state["workbench_prompt_label_after_draw"])
             if "workbench_class_colors" in state:
                 prefs.workbench_class_colors = normalize_custom_label_colors(state["workbench_class_colors"])
+            if "workbench_sidebar_visible" in state:
+                prefs.workbench_sidebar_visible = bool(state["workbench_sidebar_visible"])
+            if "workbench_sidebar_mode" in state:
+                prefs.workbench_sidebar_mode = normalize_workbench_sidebar_mode(
+                    state["workbench_sidebar_mode"]
+                )
+            if "workbench_sidebar_tab" in state:
+                prefs.workbench_sidebar_tab = normalize_workbench_sidebar_tab(
+                    state["workbench_sidebar_tab"]
+                )
             if "remember_last_dir" in state:
                 prefs.remember_last_dir = bool(state["remember_last_dir"])
             if "default_prefer_gpu" in state:

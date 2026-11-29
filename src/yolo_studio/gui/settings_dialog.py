@@ -552,6 +552,9 @@ class SettingsDialog(QDialog):
         self._wb_box_stroke_opacity = prefs.workbench_box_stroke_opacity
         self._wb_prompt_label_after_draw = prefs.workbench_prompt_label_after_draw
         self._wb_class_colors = dict(prefs.workbench_class_colors)
+        self._wb_sidebar_visible = bool(prefs.workbench_sidebar_visible)
+        self._wb_sidebar_mode = prefs.workbench_sidebar_mode
+        self._wb_sidebar_tab = prefs.workbench_sidebar_tab
         self._loading_from_store = True
         try:
             idx = self.provider_combo.findData(prefs.provider)
@@ -650,6 +653,9 @@ class SettingsDialog(QDialog):
             workbench_box_stroke_opacity=self._wb_box_stroke_opacity,
             workbench_prompt_label_after_draw=self._wb_prompt_label_after_draw,
             workbench_class_colors=dict(self._wb_class_colors),
+            workbench_sidebar_visible=self._wb_sidebar_visible,
+            workbench_sidebar_mode=self._wb_sidebar_mode,
+            workbench_sidebar_tab=self._wb_sidebar_tab,
             remember_last_dir=self.remember_last_dir_chk.isChecked(),
             default_prefer_gpu=self.default_prefer_gpu_chk.isChecked(),
         )

@@ -166,6 +166,19 @@ QWidget#metricCard {
     border-radius: 6px;
     background-color: #f8fafc;
 }
+QTabWidget#mainTabs[workbenchEdge="true"]::pane {
+    border-top: 1px solid #d0d7de;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    margin: 0px;
+    padding: 0px;
+}
+QTabWidget#mainTabs[focusMode="true"]::pane {
+    border: none;
+    margin: 0px;
+    padding: 0px;
+}
 """
 
 
@@ -256,8 +269,10 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(APP_STYLESHEET)
 
         central = QWidget()
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(10, 10, 10, 10)
+        self._central_layout = QVBoxLayout(central)
+        self._central_layout.setContentsMargins(10, 10, 10, 10)
+        self._central_layout.setSpacing(0)
+        layout = self._central_layout
 
         if lazy_init:
             self.device_info = DeviceInfo(
@@ -274,6 +289,9 @@ class MainWindow(QMainWindow):
         self.settings_store = AppSettingsStore(workspace_root=workspace_root, parent=self)
 
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("mainTabs")
+        self.tabs.setProperty("workbenchEdge", False)
+        self.tabs.setProperty("focusMode", False)
         self.extract_tab = ExtractTab(workspace_root)
         self.labeling_tab = LabelingStudioTab(
             workspace_root,
@@ -307,8 +325,8 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.eval_tab, "6. 验证、推理与导出")
 
         # 右上角常驻全局设置入口（快捷键 Ctrl+,），采用单色矢量齿轮 + 无边框幽灵按钮融入标签栏
-        corner = QWidget(self.tabs)
-        corner_lay = QHBoxLayout(corner)
+        self._tab_corner = QWidget(self.tabs)
+        corner_lay = QHBoxLayout(self._tab_corner)
         corner_lay.setContentsMargins(0, 0, 2, 3)
         corner_lay.setSpacing(0)
         self.settings_btn = QPushButton("设置")
@@ -322,7 +340,7 @@ class MainWindow(QMainWindow):
         self.settings_btn.setToolTip("打开全局设置：AI 大模型、本地 SAM 模型与通用偏好 (Ctrl+,)")
         self.settings_btn.clicked.connect(lambda: self.open_settings_dialog(PAGE_AI))
         corner_lay.addWidget(self.settings_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
+        self.tabs.setCornerWidget(self._tab_corner, Qt.Corner.TopRightCorner)
 
         self.settings_action = QAction("全局设置", self)
         self.settings_action.setShortcut(QKeySequence("Ctrl+,"))
@@ -340,6 +358,8 @@ class MainWindow(QMainWindow):
         self.labeling_tab.send_to_review.connect(self._on_labeling_to_review)
         self.labeling_tab.annotations_changed.connect(self._on_annotations_changed)
         self.labeling_tab.open_settings_requested.connect(self.open_settings_dialog)
+        self.labeling_tab.focus_mode_changed.connect(self._on_workbench_focus_mode_changed)
+        self.tabs.currentChanged.connect(self._on_current_tab_changed)
         self.review_tab.open_in_workbench.connect(self._on_open_in_workbench)
         self.review_tab.send_cleaned_dataset.connect(self._on_cleaned_ready)
         self.review_tab.open_settings_requested.connect(self.open_settings_dialog)
@@ -353,6 +373,7 @@ class MainWindow(QMainWindow):
         )
 
         self._restore_settings()
+        self._sync_workbench_chrome()
 
         # 关闭时等待后台线程结束的轮询定时器（仅在用户确认停止任务或等待后台初始化线程收尾时启动）
         self._close_wait_timer = QTimer(self)
@@ -406,6 +427,48 @@ class MainWindow(QMainWindow):
     def _clear_title_status(self) -> None:
         self._title_status_timer.stop()
         self.setWindowTitle(self._base_window_title)
+
+    def _on_current_tab_changed(self, _index: int) -> None:
+        """切换主标签页时同步工作台全出血边距；离开标注工作台时自动退出专注模式防止藏匿顶栏。"""
+        if self.tabs.currentWidget() is not self.labeling_tab and self.labeling_tab.is_focus_mode():
+            self.labeling_tab.set_focus_mode(False)
+        self._sync_workbench_chrome()
+
+    def _on_workbench_focus_mode_changed(self, _active: bool) -> None:
+        """响应标注工作台专注全画布模式切换，即时隐藏或恢复主标签栏与窗口外边距。"""
+        self._sync_workbench_chrome()
+
+    def _sync_workbench_chrome(self) -> None:
+        """根据当前是否位于标注工作台及专注全画布态，动态调整主窗口外边距与标签栏可见性。
+
+        设计原因：
+            其余 5 个表单/仪表盘标签页保留 10 px 呼吸边距；进入「2. 标注工作台」后自动收紧为
+            全出血贴边布局，开启专注模式 (F11) 时进一步隐藏顶部主标签栏与右上角按钮，把画布可用
+            高度推至窗口物理上限。
+        """
+        is_wb = self.tabs.currentWidget() is self.labeling_tab
+        focus_active = is_wb and self.labeling_tab.is_focus_mode()
+
+        if focus_active:
+            self._central_layout.setContentsMargins(0, 0, 0, 0)
+        elif is_wb:
+            self._central_layout.setContentsMargins(2, 2, 2, 0)
+        else:
+            self._central_layout.setContentsMargins(10, 10, 10, 10)
+
+        self.tabs.tabBar().setVisible(not focus_active)
+        self._tab_corner.setVisible(not focus_active)
+
+        edge_changed = self.tabs.property("workbenchEdge") != is_wb
+        focus_changed = self.tabs.property("focusMode") != focus_active
+        if edge_changed or focus_changed:
+            self.tabs.setProperty("workbenchEdge", is_wb)
+            self.tabs.setProperty("focusMode", focus_active)
+            style = self.tabs.style()
+            if style is not None:
+                style.unpolish(self.tabs)
+                style.polish(self.tabs)
+            self.tabs.updateGeometry()
 
     def _on_frames_ready(self, frames_dir: str) -> None:
         """同步抽帧输出目录至数据集页与智能标注页；用户仍停留在抽帧页时自动切至标注工作台。

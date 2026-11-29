@@ -2,10 +2,12 @@
 
 职责：
     提供面向 YOLO 目标检测（矩形框）与 AI 复核闭环的高性能原生 PyQt6 标注工作台：
-    左侧图片文件列表（搜索/状态筛选/进度统计）、中央可精准锚点缩放与自由平移交互画布
-    （`R/W` 拖拽或两点画框、`Q` 本地 SAM 2.1 多点正负提示点选成框、`H` 抓手平移、`E` 编辑与 8 控制点精修、方向键微调、`Tab` 轮选、
-    `Ctrl+C/V` 跨图粘贴、撤销重做、AI 漏标提醒横幅、切图保持视野与图片内存缓存）、
-    右侧类别管理与目标框详情面板（展示 LLM/SAM 审核理由与置信度，支持一键本地 SAM 像素级贴边收框与单框局部 AI 精修），
+    全出血贴边超大交互画布（`R/W` 拖拽或两点画框、`Q` 本地 SAM 2.1 多点正负提示点选成框、`H` 抓手平移、`E` 编辑与 8 控制点精修、
+    方向键微调、`Tab` 轮选、`Ctrl+C/V` 跨图粘贴、撤销重做、AI 漏标提醒横幅、切图保持视野与图片内存缓存）、
+    超薄单行顶栏（含当前绘制类别速切胶囊、一键收起侧栏 `F9`/`Ctrl+\\` 与专注全画布模式 `F11`）、
+    超薄底栏（含视图辅助、缩放与专注模式快捷导航条）、
+    以及右侧可一键折叠的现代停靠检查器（最右缘常驻 34 px 实时计数竖轨，支持「单页聚焦高可视列表」与「三段同屏分栏」双态无缝切换，
+    涵盖类别管理、当前图目标框与详情及图片列表），
     并与「1. 视频抽帧」「3. 自动智能标注」「4. 数据集准备」实现双向路径与变更信号联动。
 
 运行环境与协作边界：
@@ -86,6 +88,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSplitter,
+    QStackedWidget,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -134,10 +137,14 @@ from yolo_studio.gui.annotation_canvas import (
     load_image_pixmap,
 )
 from yolo_studio.gui.app_settings import (
+    WORKBENCH_SIDEBAR_MODE_SPLIT,
+    WORKBENCH_SIDEBAR_MODE_TABBED,
     AppPreferences,
     AppSettingsStore,
     build_llm_probe_config,
     format_llm_summary,
+    normalize_workbench_sidebar_mode,
+    normalize_workbench_sidebar_tab,
     validate_llm_credentials,
 )
 from yolo_studio.gui.class_picker_dialog import ClassPickerDialog
@@ -224,7 +231,7 @@ class _ElidedStatusLabel(QLabel):
         self._apply_elided_text()
 
     def _apply_elided_text(self) -> None:
-        avail = max(40, self.contentsRect().width())
+        avail = max(40, self.contentsRect().width() - 4)
         elided = self.fontMetrics().elidedText(
             self._full_text, Qt.TextElideMode.ElideMiddle, avail
         )
@@ -248,6 +255,29 @@ class _CompactFooterLabel(QLabel):
     def minimumSizeHint(self) -> QSize:  # type: ignore[override]
         hint = super().minimumSizeHint()
         return QSize(min(self._fixed_min_w, hint.width()), hint.height())
+
+
+class _ClickableFooterLabel(_CompactFooterLabel):
+    """支持左键单击弹出快捷菜单的紧凑底栏状态标签（供模式徽章在专注模式下快速切模式）。"""
+
+    clicked = Signal()
+
+    def __init__(
+        self,
+        text: str = "",
+        *,
+        min_width: int = 40,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(text, min_width=min_width, parent=parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
 
 def _make_color_icon(rgb: tuple[int, int, int], size: int = 12) -> QIcon:
@@ -1120,6 +1150,7 @@ class LabelingStudioTab(QWidget):
     send_to_review = Signal(str)  # 参数：(图片目录)
     annotations_changed = Signal(str)  # 参数：(发生 .json 写入/修改的目录)
     open_settings_requested = Signal(str)  # 参数：设置弹窗目标分组键（如 "ai" / "local_models"）
+    focus_mode_changed = Signal(bool)  # 参数：是否处于专注全画布模式 (F11)
 
     def __init__(
         self,
@@ -1203,6 +1234,19 @@ class LabelingStudioTab(QWidget):
         # 数据集健康体检非模态面板
         self._health_dialog: DatasetHealthDialog | None = None
         self._scoped_actions: list[QAction] = []
+        # 右侧可折叠检查器与专注全画布模式状态（仅控制界面空间布局，不改动任何标注数据）
+        _init_layout_prefs = self.settings_store.preferences
+        self._sidebar_visible: bool = bool(_init_layout_prefs.workbench_sidebar_visible)
+        self._sidebar_mode: str = normalize_workbench_sidebar_mode(
+            _init_layout_prefs.workbench_sidebar_mode
+        )
+        self._active_sidebar_tab: str = normalize_workbench_sidebar_tab(
+            _init_layout_prefs.workbench_sidebar_tab
+        )
+        self._saved_sidebar_width: int = 252
+        self._focus_mode: bool = False
+        self._focus_prev_sidebar_visible: bool = True
+        self._applying_layout_prefs: bool = False
         self._clipboard_boxes: list[RectAnnotation] = []
         self._clipboard_source_image: Path | None = None
         self._pixmap_cache: OrderedDict[tuple[Path, int, int], tuple[QPixmap, int, int]] = OrderedDict()
@@ -1237,6 +1281,8 @@ class LabelingStudioTab(QWidget):
         self._refresh_ai_tooltips()
         self._refresh_box_opacity_button()
         self._refresh_new_class_color_button()
+        self._refresh_active_class_button()
+        self._refresh_side_rail_badges()
         self._refresh_action_states()
 
     # ------------------------------------------------------------------
@@ -1244,32 +1290,38 @@ class LabelingStudioTab(QWidget):
     # ------------------------------------------------------------------
     def _init_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(6)
+        # 全出血紧贴主容器，释放原多层圆角外框浪费的垂直与水平画布像素
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # 1) 单行精简主工具栏（模式分段胶囊 + 智能修框 + 框操作 + 翻页/通过 + 视图偏好 + 右端工作流出口）
-        tools = QFrame()
+        # 1) 单行超薄主工具栏（模式分段胶囊 + 智能修框 + 框操作 + 翻页/通过 + 视图偏好 + 当前类别速切 + 布局/工作流出口）
+        self.toolbar_frame = QFrame()
+        tools = self.toolbar_frame
         tools.setObjectName("workbenchTools")
         tools.setStyleSheet(
-            "QFrame#workbenchTools { background-color: #ffffff; border: 1px solid #d8dee4; border-radius: 6px; }"
-            "QPushButton { padding: 3px 7px; font-size: 12px; }"
+            "QFrame#workbenchTools { background-color: #ffffff; border: none; border-bottom: 1px solid #d8dee4; }"
+            "QPushButton { padding: 2px 5px; font-size: 12px; min-height: 20px; min-width: 0px; }"
             "QCheckBox { font-size: 12px; spacing: 3px; }"
             "QPushButton#segEditBtn { border-top-right-radius: 0px; border-bottom-right-radius: 0px; }"
             "QPushButton#segDrawBtn { border-radius: 0px; border-left: none; }"
             "QPushButton#segSamBtn { border-radius: 0px; border-left: none; }"
             "QPushButton#segPanBtn { border-top-left-radius: 0px; border-bottom-left-radius: 0px; border-left: none; }"
             "QPushButton#segEditBtn:checked { background-color: #ddf4ff; border-color: #0969da; color: #0550ae; font-weight: 600; }"
-            "QPushButton#segDrawBtn:checked { background-color: #ffebe9; border: 1px solid #cf222e; padding-left: 6px; color: #a40e26; font-weight: 600; }"
-            "QPushButton#segSamBtn:checked { background-color: #e6fffa; border: 1px solid #0d9488; padding-left: 6px; color: #115e59; font-weight: 600; }"
-            "QPushButton#segPanBtn:checked { background-color: #fff8c5; border: 1px solid #bf8700; padding-left: 6px; color: #7d4e00; font-weight: 600; }"
+            "QPushButton#segDrawBtn:checked { background-color: #ffebe9; border: 1px solid #cf222e; padding-left: 4px; color: #a40e26; font-weight: 600; }"
+            "QPushButton#segSamBtn:checked { background-color: #e6fffa; border: 1px solid #0d9488; padding-left: 4px; color: #115e59; font-weight: 600; }"
+            "QPushButton#segPanBtn:checked { background-color: #fff8c5; border: 1px solid #bf8700; padding-left: 4px; color: #7d4e00; font-weight: 600; }"
             "QPushButton#verifyNextBtn { background-color: #eafaf1; border-color: #2da44e; color: #1a7f37; font-weight: 600; }"
             "QPushButton#verifyNextBtn:hover { background-color: #dafbe1; }"
             "QPushButton#verifyNextBtn:disabled { background-color: #f2f2f2; border-color: #d0d7de; color: #999999; }"
-            "QPushButton#accentActionBtn { padding: 3px 8px; font-size: 12px; }"
+            "QPushButton#activeClassBtn { background-color: #f6f8fa; border: 1px solid #d0d7de; color: #24292f; font-weight: 600; padding: 2px 6px; }"
+            "QPushButton#activeClassBtn:hover { background-color: #eaeef2; border-color: #afb8c1; }"
+            "QPushButton#layoutToggleBtn { padding: 2px 5px; font-size: 12px; color: #57606a; }"
+            "QPushButton#layoutToggleBtn:checked { background-color: #ddf4ff; border-color: #0969da; color: #0550ae; font-weight: 600; }"
+            "QPushButton#accentActionBtn { padding: 2px 6px; font-size: 12px; }"
         )
         t_lay = QHBoxLayout(tools)
-        t_lay.setContentsMargins(6, 4, 6, 4)
-        t_lay.setSpacing(4)
+        t_lay.setContentsMargins(5, 2, 5, 2)
+        t_lay.setSpacing(2)
 
         self.open_dir_btn = QPushButton("打开目录")
         self.open_dir_btn.setToolTip("打开待标注图片目录（自动递归加载子目录与已有 .json）")
@@ -1319,10 +1371,10 @@ class LabelingStudioTab(QWidget):
         self.redo_btn.setToolTip("重做修改 (Ctrl+Y)")
 
         self.prev_img_btn = QPushButton("◀")
-        self.prev_img_btn.setFixedWidth(26)
+        self.prev_img_btn.setFixedWidth(24)
         self.prev_img_btn.setToolTip("上一张图片 (A)")
         self.next_img_btn = QPushButton("▶")
-        self.next_img_btn.setFixedWidth(26)
+        self.next_img_btn.setFixedWidth(24)
         self.next_img_btn.setToolTip("下一张图片 (D)")
         self.save_btn = QPushButton("保存")
         self.save_btn.setToolTip("立即保存当前图片标注到同名 .json (Ctrl+S)")
@@ -1340,11 +1392,29 @@ class LabelingStudioTab(QWidget):
         self.auto_save_chk.setChecked(True)
         self.auto_save_chk.setToolTip("切图或退出前自动保存已修改的 .json 标注")
 
+        # 顶栏常驻当前绘制类别速切胶囊（侧栏折叠时仍可直观查看并快速切换当前绘制类别）
+        self.active_class_btn = QPushButton("类别 ▾")
+        self.active_class_btn.setObjectName("activeClassBtn")
+        self.active_class_btn.setMaximumWidth(104)
+        self.active_class_btn.setToolTip("当前绘制类别（点击快速切换；改选中框类别请按数字键 1-9 或 C）")
+
         self.to_review_btn = QPushButton("→智能标注")
         self.to_review_btn.setToolTip("将当前图片目录发送到「3. 自动智能标注」")
         self.to_dataset_btn = QPushButton("→数据集")
         self.to_dataset_btn.setObjectName("accentActionBtn")
         self.to_dataset_btn.setToolTip("将当前图片目录与类别清单发送到「4. 数据集准备」")
+
+        self.focus_mode_btn = QPushButton("专注")
+        self.focus_mode_btn.setObjectName("layoutToggleBtn")
+        self.focus_mode_btn.setCheckable(True)
+        self.focus_mode_btn.setToolTip(
+            "专注全画布模式 (F11)：隐藏顶部标签栏与主工具栏并收起右侧抽屉，最大化画布视野；再按 F11 或点底栏/右轨按钮退出"
+        )
+        self.toggle_sidebar_btn = QPushButton("侧栏")
+        self.toggle_sidebar_btn.setObjectName("layoutToggleBtn")
+        self.toggle_sidebar_btn.setCheckable(True)
+        self.toggle_sidebar_btn.setChecked(self._sidebar_visible)
+        self.toggle_sidebar_btn.setToolTip("展开或收起右侧检查器面板 (F9 / Ctrl+\\)")
 
         for w in (
             self.open_dir_btn,
@@ -1365,8 +1435,11 @@ class LabelingStudioTab(QWidget):
             self.keep_view_chk,
             self.show_labels_chk,
             self.auto_save_chk,
+            self.active_class_btn,
             self.to_review_btn,
             self.to_dataset_btn,
+            self.focus_mode_btn,
+            self.toggle_sidebar_btn,
         ):
             w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
@@ -1390,28 +1463,39 @@ class LabelingStudioTab(QWidget):
         t_lay.addWidget(self.keep_view_chk)
         t_lay.addWidget(self.show_labels_chk)
         t_lay.addWidget(self.auto_save_chk)
+        t_lay.addWidget(self._make_vsep())
+        t_lay.addWidget(self.active_class_btn)
         t_lay.addStretch(1)
         t_lay.addWidget(self.to_review_btn)
         t_lay.addWidget(self.to_dataset_btn)
+        t_lay.addWidget(self._make_vsep())
+        t_lay.addWidget(self.focus_mode_btn)
+        t_lay.addWidget(self.toggle_sidebar_btn)
         root.addWidget(tools)
 
-        # 2) 两栏主分割区：左侧超大标注画布 + 右侧三段可调卡片栏
+        # 2) 主体区域：左侧全出血超大画布 + 可折叠双态右侧检查器抽屉 + 右缘 34px 竖向活动切换条
+        body_container = QWidget()
+        body_lay = QHBoxLayout(body_container)
+        body_lay.setContentsMargins(0, 0, 0, 0)
+        body_lay.setSpacing(0)
+
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.setHandleWidth(4)
 
-        # --- 左栏：AI 复核提醒横幅 + 核心画布 + 底部栏（保持原有底栏不变） ---
+        # --- 左栏：按需提醒横幅 + 全出血核心画布 + 超薄底部控制条 ---
         center_panel = QWidget()
         center_lay = QVBoxLayout(center_panel)
         center_lay.setContentsMargins(0, 0, 0, 0)
-        center_lay.setSpacing(4)
+        center_lay.setSpacing(0)
 
         self.review_banner = QFrame()
         self.review_banner.setStyleSheet(
-            "QFrame { background-color: #fff8c5; border: 1px solid #d4a72c; border-radius: 5px; }"
+            "QFrame { background-color: #fff8c5; border: none; border-bottom: 1px solid #d4a72c; }"
         )
         banner_lay = QHBoxLayout(self.review_banner)
-        banner_lay.setContentsMargins(10, 4, 10, 4)
-        banner_lay.setSpacing(8)
+        banner_lay.setContentsMargins(8, 3, 8, 3)
+        banner_lay.setSpacing(6)
         self.review_banner_label = QLabel("")
         self.review_banner_label.setWordWrap(True)
         self.review_banner_label.setStyleSheet("border: none; color: #6f4e00; font-weight: 500; font-size: 12px;")
@@ -1435,10 +1519,10 @@ class LabelingStudioTab(QWidget):
 
         self.audit_banner = QFrame()
         self.audit_banner.setStyleSheet(
-            "QFrame { background-color: #faf5ff; border: 1px solid #c084fc; border-radius: 5px; }"
+            "QFrame { background-color: #faf5ff; border: none; border-bottom: 1px solid #c084fc; }"
         )
         audit_b_lay = QHBoxLayout(self.audit_banner)
-        audit_b_lay.setContentsMargins(10, 4, 10, 4)
+        audit_b_lay.setContentsMargins(8, 3, 8, 3)
         audit_b_lay.setSpacing(6)
         self.audit_banner_label = QLabel("")
         self.audit_banner_label.setWordWrap(True)
@@ -1479,29 +1563,76 @@ class LabelingStudioTab(QWidget):
         )
         center_lay.addWidget(self.canvas, 1)
 
-        footer = QFrame()
+        self.footer_frame = QFrame()
+        footer = self.footer_frame
+        footer.setObjectName("workbenchFooter")
         footer.setStyleSheet(
-            "QFrame { background-color: #f6f8fa; border: 1px solid #d8dee4; border-radius: 4px; }"
-            "QLabel { border: none; color: #57606a; font-size: 12px; }"
-            "QPushButton { padding: 2px 5px; font-size: 11px; min-height: 20px; }"
+            "QFrame#workbenchFooter { background-color: #f6f8fa; border: none; border-top: 1px solid #d8dee4; }"
+            "QLabel { border: none; color: #57606a; font-size: 11px; }"
+            "QPushButton { padding: 1px 4px; font-size: 11px; min-height: 19px; min-width: 0px; }"
             "QPushButton#footerToggleBtn:checked { background-color: #ddf4ff; border-color: #0969da; color: #0550ae; font-weight: 600; }"
             "QPushButton#footerEnhanceBtn:checked { background-color: #fff8c5; border-color: #bf8700; color: #7d4e00; font-weight: 600; }"
+            "QPushButton#focusClassBtn { background-color: #ffffff; border: 1px solid #d0d7de; color: #24292f; font-weight: 600; padding: 1px 6px; }"
+            "QPushButton#focusVerifyBtn { background-color: #eafaf1; border: 1px solid #2da44e; color: #1a7f37; font-weight: 600; }"
+            "QPushButton#focusVerifyBtn:hover { background-color: #dafbe1; }"
+            "QPushButton#focusExitBtn { background-color: #ddf4ff; border: 1px solid #0969da; color: #0550ae; font-weight: 600; }"
+            "QPushButton#focusExitBtn:hover { background-color: #cce8ff; }"
         )
         f_lay = QHBoxLayout(footer)
-        f_lay.setContentsMargins(6, 3, 6, 3)
-        f_lay.setSpacing(4)
-        self.mode_badge_label = _CompactFooterLabel("模式: 编辑", min_width=44)
-        self.mode_badge_label.setStyleSheet("border: none; color: #0969da; font-weight: 600; font-size: 12px;")
+        f_lay.setContentsMargins(6, 2, 6, 2)
+        f_lay.setSpacing(3)
+        self.mode_badge_label = _ClickableFooterLabel("模式: 编辑", min_width=44)
+        self.mode_badge_label.setToolTip("点击快速切换交互模式（编辑 E / 画框 R / 点选 Q / 抓手 H）")
+        self.mode_badge_label.setStyleSheet("border: none; color: #0969da; font-weight: 600; font-size: 11px;")
         self.img_info_label = _CompactFooterLabel("分辨率: -", min_width=0)
         self.cursor_info_label = _CompactFooterLabel("坐标: -", min_width=0)
         self.hint_info_label = _ElidedStatusLabel(
-            "滚轮缩放 · 拖空白/右键/空格平移 · V隐指向框 · U倒序显 · [/]单显 · Shift+V复用上帧 · ?快捷键",
+            "滚轮缩放 · 拖空白/右键/空格平移 · V隐/U显 · F9侧栏 · F11专注 · ?快捷键",
             min_width=0,
         )
         self.hint_info_label.setStyleSheet("border: none; color: #8c959f; font-size: 11px;")
         self.zoom_info_label = QLabel("缩放: 100%", self)
         self.zoom_info_label.setVisible(False)
         self.save_state_label = _CompactFooterLabel("", min_width=0)
+
+        # 专注全画布模式 (F11) 下在底栏自动浮现的紧凑导航/切类/通过/退出控制组
+        self.focus_footer_bar = QWidget()
+        ff_lay = QHBoxLayout(self.focus_footer_bar)
+        ff_lay.setContentsMargins(0, 0, 0, 0)
+        ff_lay.setSpacing(3)
+        self.focus_class_btn = QPushButton("类别 ▾")
+        self.focus_class_btn.setObjectName("focusClassBtn")
+        self.focus_class_btn.setMaximumWidth(116)
+        self.focus_class_btn.setToolTip("当前绘制类别（点击快速切换；也可按数字键 1-9 或 C）")
+        self.focus_prev_btn = QPushButton("◀")
+        self.focus_prev_btn.setFixedWidth(22)
+        self.focus_prev_btn.setToolTip("上一张图片 (A)")
+        self.focus_progress_label = _CompactFooterLabel("0/0", min_width=28)
+        self.focus_progress_label.setStyleSheet("border: none; color: #24292f; font-weight: 600; font-size: 11px;")
+        self.focus_next_btn = QPushButton("▶")
+        self.focus_next_btn.setFixedWidth(22)
+        self.focus_next_btn.setToolTip("下一张图片 (D)")
+        self.focus_verify_btn = QPushButton("✓通过(F)")
+        self.focus_verify_btn.setObjectName("focusVerifyBtn")
+        self.focus_verify_btn.setToolTip("确认通过当前图并切换下一张 (F)")
+        self.focus_exit_btn = QPushButton("退出专注(F11)")
+        self.focus_exit_btn.setObjectName("focusExitBtn")
+        self.focus_exit_btn.setToolTip("退出专注全画布模式，恢复顶部工作流标签栏与主工具栏 (F11)")
+        for fw in (
+            self.focus_class_btn,
+            self.focus_prev_btn,
+            self.focus_next_btn,
+            self.focus_verify_btn,
+            self.focus_exit_btn,
+        ):
+            fw.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        ff_lay.addWidget(self.focus_class_btn)
+        ff_lay.addWidget(self.focus_prev_btn)
+        ff_lay.addWidget(self.focus_progress_label)
+        ff_lay.addWidget(self.focus_next_btn)
+        ff_lay.addWidget(self.focus_verify_btn)
+        ff_lay.addWidget(self.focus_exit_btn)
+        self.focus_footer_bar.setVisible(False)
 
         self.sam_hover_preview_chk = QCheckBox("悬停预览")
         self.sam_hover_preview_chk.setChecked(
@@ -1520,7 +1651,7 @@ class LabelingStudioTab(QWidget):
         self.crosshair_btn.setToolTip("全模式常显中心留空的细十字准星，方便编辑对齐边缘；样式可在「⚙ 设置 → 通用设置」中调整 (快捷键 X)")
 
         self.shortcut_help_btn = QPushButton("?")
-        self.shortcut_help_btn.setFixedWidth(24)
+        self.shortcut_help_btn.setFixedWidth(22)
         self.shortcut_help_btn.setToolTip("打开工作台快捷键速查面板 (? / F1)")
 
         enhance_grp = QWidget()
@@ -1535,9 +1666,9 @@ class LabelingStudioTab(QWidget):
             "一键开关暗部/对比度临时视图增强（仅影响画布显示，绝不修改磁盘原图；快捷键 B）"
         )
         self.view_enhance_menu_btn = QPushButton("▾")
-        self.view_enhance_menu_btn.setFixedWidth(20)
+        self.view_enhance_menu_btn.setFixedWidth(18)
         self.view_enhance_menu_btn.setStyleSheet(
-            "border-top-left-radius: 0px; border-bottom-left-radius: 0px; border-left: none; padding: 2px 2px;"
+            "border-top-left-radius: 0px; border-bottom-left-radius: 0px; border-left: none; padding: 1px 2px;"
         )
         self.view_enhance_menu_btn.setToolTip("调节临时视图增强参数（暗部 Gamma / 对比度 / 亮度）或切换预设")
         enhance_lay.addWidget(self.view_enhance_btn)
@@ -1563,12 +1694,12 @@ class LabelingStudioTab(QWidget):
         )
 
         self.zoom_out_btn = QPushButton("−")
-        self.zoom_out_btn.setFixedWidth(26)
+        self.zoom_out_btn.setFixedWidth(22)
         self.zoom_out_btn.setToolTip("缩小画布 (- / Ctrl+-)")
         self.zoom_menu_btn = QPushButton("100% ▾")
         self.zoom_menu_btn.setToolTip("点击选择预设缩放倍率")
         self.zoom_in_btn = QPushButton("+")
-        self.zoom_in_btn.setFixedWidth(26)
+        self.zoom_in_btn.setFixedWidth(22)
         self.zoom_in_btn.setToolTip("放大画布 (+ / Ctrl+=)")
         self.fit_btn = QPushButton("适应(0)")
         self.fit_btn.setToolTip("将整张图片居中适配到画布可视区域 (0 / Ctrl+0 / 双击空白)")
@@ -1594,7 +1725,14 @@ class LabelingStudioTab(QWidget):
         f_lay.addWidget(self.img_info_label)
         f_lay.addWidget(self.cursor_info_label)
         f_lay.addWidget(self.hint_info_label, 1)
+        self._focus_footer_spacer = QWidget()
+        self._focus_footer_spacer.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored
+        )
+        self._focus_footer_spacer.setVisible(False)
+        f_lay.addWidget(self._focus_footer_spacer, 1)
         f_lay.addWidget(self.save_state_label)
+        f_lay.addWidget(self.focus_footer_bar)
         f_lay.addWidget(self._make_vsep())
         f_lay.addWidget(self.sam_hover_preview_chk)
         f_lay.addWidget(self.crosshair_btn)
@@ -1613,26 +1751,45 @@ class LabelingStudioTab(QWidget):
         center_lay.addWidget(footer)
         self.main_splitter.addWidget(center_panel)
 
-        # --- 右栏：三段可调白底圆角卡片（类别清单 / 当前图目标框 / 图片文件列表） ---
-        right_panel = QWidget()
-        right_panel.setMinimumWidth(270)
-        right_panel.setMaximumWidth(440)
-        right_panel.setStyleSheet(
-            "QFrame#sideCard { background-color: #ffffff; border: 1px solid #d8dee4; border-radius: 6px; }"
+        # --- 右侧可折叠双态检查器抽屉（单页聚焦模式 / 三段同屏分栏模式） ---
+        self.side_drawer = QFrame()
+        self.side_drawer.setObjectName("sideDrawer")
+        self.side_drawer.setMinimumWidth(244)
+        self.side_drawer.setMaximumWidth(440)
+        self.side_drawer.setStyleSheet(
+            "QFrame#sideDrawer { background-color: #ffffff; border: none; border-left: 1px solid #d8dee4; }"
+            "QFrame#sideCard { background-color: #ffffff; border: none; }"
+            "QFrame#sideCard[splitCard='true'] { border-bottom: 1px solid #d8dee4; }"
         )
-        right_outer = QVBoxLayout(right_panel)
+        right_outer = QVBoxLayout(self.side_drawer)
         right_outer.setContentsMargins(0, 0, 0, 0)
         right_outer.setSpacing(0)
 
+        self._side_mode_stack = QStackedWidget()
+        self._tabbed_side_stack = QStackedWidget()
+        self._tab_slots: dict[str, tuple[QWidget, QVBoxLayout]] = {}
+        for slot_key in ("classes", "objects", "files"):
+            slot_widget = QWidget()
+            slot_lay = QVBoxLayout(slot_widget)
+            slot_lay.setContentsMargins(0, 0, 0, 0)
+            slot_lay.setSpacing(0)
+            self._tab_slots[slot_key] = (slot_widget, slot_lay)
+            self._tabbed_side_stack.addWidget(slot_widget)
+
         self.right_splitter = QSplitter(Qt.Orientation.Vertical)
         self.right_splitter.setChildrenCollapsible(False)
+        self.right_splitter.setHandleWidth(4)
+
+        self._side_mode_stack.addWidget(self._tabbed_side_stack)
+        self._side_mode_stack.addWidget(self.right_splitter)
 
         # 卡片 1：类别清单（导入/保存/添加/右键重命名与移除）
-        cls_card = QFrame()
+        self._cls_card = QFrame()
+        cls_card = self._cls_card
         cls_card.setObjectName("sideCard")
         cls_lay = QVBoxLayout(cls_card)
-        cls_lay.setContentsMargins(8, 6, 8, 6)
-        cls_lay.setSpacing(5)
+        cls_lay.setContentsMargins(7, 5, 7, 5)
+        cls_lay.setSpacing(4)
 
         cls_hdr = QHBoxLayout()
         cls_hdr.setSpacing(4)
@@ -1699,43 +1856,43 @@ class LabelingStudioTab(QWidget):
         self.unique_label_list = _EmptyHintListWidget(
             "暂无类别\n在上方输入名称回车添加，或点击「导入」"
         )
+        self.unique_label_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.unique_label_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.unique_label_list.setStyleSheet(
             "QListWidget { border: 1px solid #d0d7de; border-radius: 4px; font-size: 12px; }"
             "QListWidget::item { padding: 3px 4px; }"
         )
         cls_lay.addWidget(self.unique_label_list, 1)
-        self.right_splitter.addWidget(cls_card)
 
         # 卡片 2：当前图目标框 + 按需展开的紧凑详情卡
-        obj_card = QFrame()
+        self._obj_card = QFrame()
+        obj_card = self._obj_card
         obj_card.setObjectName("sideCard")
         obj_lay = QVBoxLayout(obj_card)
-        obj_lay.setContentsMargins(8, 6, 8, 6)
-        obj_lay.setSpacing(5)
+        obj_lay.setContentsMargins(7, 5, 7, 5)
+        obj_lay.setSpacing(4)
 
         obj_hdr = QHBoxLayout()
-        obj_hdr.setSpacing(4)
-        self.obj_title_label = QLabel("当前图目标框 (0)")
-        self.obj_title_label.setStyleSheet("font-weight: 600; color: #24292f;")
+        obj_hdr.setSpacing(3)
+        self.obj_title_label = _ElidedStatusLabel("目标框 (0)", min_width=62)
+        self.obj_title_label.setStyleSheet("border: none; font-weight: 600; color: #24292f;")
         self.copy_prev_boxes_btn = QPushButton("←上帧")
         self.copy_prev_boxes_btn.setToolTip(
             "一键复制上一张图片中的全部目标框到当前图（自动跳过已重合框，Ctrl+Z 可撤回；快捷键 Shift+V）"
         )
         self.copy_prev_boxes_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.copy_prev_boxes_btn.setStyleSheet("padding: 2px 7px; font-size: 11px;")
+        self.copy_prev_boxes_btn.setStyleSheet("padding: 2px 5px; font-size: 11px;")
         self.track_forward_btn = QPushButton("向后追踪")
         self.track_forward_btn.setToolTip(
             "使用本地 SAM 2.1 记忆库将当前帧目标框向后连续追踪传播多帧（适合连续抽帧）"
         )
         self.track_forward_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.track_forward_btn.setStyleSheet("padding: 2px 7px; font-size: 11px;")
+        self.track_forward_btn.setStyleSheet("padding: 2px 5px; font-size: 11px;")
         self.clear_boxes_btn = QPushButton("清空")
         self.clear_boxes_btn.setToolTip("清空当前图片全部目标框")
         self.clear_boxes_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.clear_boxes_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
-        obj_hdr.addWidget(self.obj_title_label)
-        obj_hdr.addStretch(1)
+        self.clear_boxes_btn.setStyleSheet("padding: 2px 6px; font-size: 11px;")
+        obj_hdr.addWidget(self.obj_title_label, 1)
         obj_hdr.addWidget(self.copy_prev_boxes_btn)
         obj_hdr.addWidget(self.track_forward_btn)
         obj_hdr.addWidget(self.clear_boxes_btn)
@@ -1841,6 +1998,7 @@ class LabelingStudioTab(QWidget):
         self.shape_list = _ShapeListWidget(
             "当前图暂无目标框\n按 R 画框，或按 Q 使用本地 SAM 点选标注"
         )
+        self.shape_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.shape_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.shape_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.shape_list.setStyleSheet(
@@ -1907,17 +2065,17 @@ class LabelingStudioTab(QWidget):
         detail_lay.addLayout(box_ai_ops)
         self.box_detail_panel.setVisible(False)
         obj_lay.addWidget(self.box_detail_panel)
-        self.right_splitter.addWidget(obj_card)
 
         # 卡片 3：图片文件列表（中部省略文件名 + 彩色圆点 + 进度条 + 页码直达 + 下一未标）
-        file_card = QFrame()
+        self._file_card = QFrame()
+        file_card = self._file_card
         file_card.setObjectName("sideCard")
         file_lay = QVBoxLayout(file_card)
-        file_lay.setContentsMargins(8, 6, 8, 6)
-        file_lay.setSpacing(5)
+        file_lay.setContentsMargins(7, 5, 7, 5)
+        file_lay.setSpacing(4)
 
         file_hdr = QHBoxLayout()
-        file_hdr.setSpacing(5)
+        file_hdr.setSpacing(3)
         file_title = QLabel("图片列表")
         file_title.setStyleSheet("font-weight: 600; color: #24292f;")
         self.status_label = _ElidedStatusLabel("未打开目录")
@@ -1927,17 +2085,17 @@ class LabelingStudioTab(QWidget):
             "数据集标注健康体检：纯离线扫描当前目录全部标注（类别不平衡、过小框、极端长宽比、重复框与待确认问题），点击一键跳转修复"
         )
         self.health_check_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.health_check_btn.setStyleSheet("padding: 2px 6px; font-size: 11px;")
+        self.health_check_btn.setStyleSheet("padding: 2px 5px; font-size: 11px;")
         self.audit_btn = QPushButton("反查")
         self.audit_btn.setToolTip(
             "模型反查：使用已训练的 YOLO .pt 权重扫描当前标注目录，按异常严重度置顶疑似漏标、错类、误标与偏移框"
         )
         self.audit_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.audit_btn.setStyleSheet("padding: 2px 6px; font-size: 11px;")
+        self.audit_btn.setStyleSheet("padding: 2px 5px; font-size: 11px;")
         self.refresh_btn = QPushButton("刷新")
         self.refresh_btn.setToolTip("重新扫描当前目录中的图片与 .json 标注状态")
         self.refresh_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.refresh_btn.setStyleSheet("padding: 2px 6px; font-size: 11px;")
+        self.refresh_btn.setStyleSheet("padding: 2px 5px; font-size: 11px;")
         file_hdr.addWidget(file_title)
         file_hdr.addWidget(self.status_label, 1)
         file_hdr.addWidget(self.health_check_btn)
@@ -2025,15 +2183,109 @@ class LabelingStudioTab(QWidget):
             "QListWidget::item { padding: 3px 4px; }"
         )
         file_lay.addWidget(self.file_list, 1)
-        self.right_splitter.addWidget(file_card)
-        self.right_splitter.setSizes([155, 200, 330])
 
-        right_outer.addWidget(self.right_splitter)
-        self.main_splitter.addWidget(right_panel)
+        right_outer.addWidget(self._side_mode_stack, 1)
+        self.main_splitter.addWidget(self.side_drawer)
         self.main_splitter.setStretchFactor(0, 1)
         self.main_splitter.setStretchFactor(1, 0)
-        self.main_splitter.setSizes([1040, 310])
-        root.addWidget(self.main_splitter, 1)
+        self.main_splitter.setSizes([1090, self._saved_sidebar_width])
+
+        # --- 最右缘 34px 纤细竖向活动切换条（收起抽屉时仍常驻边缘，随时一键唤出类别/目标框/图片） ---
+        self.side_rail = QFrame()
+        self.side_rail.setObjectName("workbenchSideRail")
+        self.side_rail.setFixedWidth(34)
+        self.side_rail.setStyleSheet(
+            "QFrame#workbenchSideRail { background-color: #f6f8fa; border: none; border-left: 1px solid #d8dee4; }"
+            "QPushButton#railTabBtn { "
+            "  background-color: transparent; border: none; border-left: 2px solid transparent; "
+            "  border-radius: 0px; padding: 4px 1px; font-size: 11px; color: #57606a; font-weight: 500; "
+            "}"
+            "QPushButton#railTabBtn:hover { background-color: #eaeef2; color: #24292f; }"
+            "QPushButton#railTabBtn:checked { "
+            "  background-color: #ffffff; border-left: 2px solid #0969da; color: #0550ae; font-weight: 600; "
+            "}"
+            "QPushButton#railToolBtn { "
+            "  background-color: transparent; border: 1px solid transparent; border-radius: 4px; "
+            "  margin: 0px 2px; padding: 3px 1px; font-size: 11px; color: #57606a; "
+            "}"
+            "QPushButton#railToolBtn:hover { background-color: #eaeef2; color: #24292f; }"
+            "QPushButton#railToolBtn:checked { "
+            "  background-color: #ddf4ff; border-color: #54aeff; color: #0550ae; font-weight: 600; "
+            "}"
+            "QPushButton#railExitFocusBtn { "
+            "  background-color: #ddf4ff; border: 1px solid #0969da; border-radius: 4px; "
+            "  margin: 0px 2px; padding: 3px 1px; font-size: 11px; color: #0550ae; font-weight: 600; "
+            "}"
+            "QPushButton#railExitFocusBtn:hover { background-color: #cce8ff; }"
+        )
+        rail_lay = QVBoxLayout(self.side_rail)
+        rail_lay.setContentsMargins(0, 4, 0, 4)
+        rail_lay.setSpacing(3)
+
+        self.rail_exit_focus_btn = QPushButton("退出")
+        self.rail_exit_focus_btn.setObjectName("railExitFocusBtn")
+        self.rail_exit_focus_btn.setFixedHeight(26)
+        self.rail_exit_focus_btn.setToolTip("退出专注全画布模式 (F11)")
+        self.rail_exit_focus_btn.setVisible(False)
+
+        self.rail_classes_btn = QPushButton("类\n0")
+        self.rail_classes_btn.setObjectName("railTabBtn")
+        self.rail_classes_btn.setCheckable(True)
+        self.rail_classes_btn.setFixedHeight(46)
+        self.rail_classes_btn.setToolTip("类别清单面板 (Alt+1；再次点击已激活项可收起侧栏)")
+
+        self.rail_objects_btn = QPushButton("框\n0")
+        self.rail_objects_btn.setObjectName("railTabBtn")
+        self.rail_objects_btn.setCheckable(True)
+        self.rail_objects_btn.setFixedHeight(46)
+        self.rail_objects_btn.setToolTip("当前图目标框面板 (Alt+2；再次点击已激活项可收起侧栏)")
+
+        self.rail_files_btn = QPushButton("图\n0")
+        self.rail_files_btn.setObjectName("railTabBtn")
+        self.rail_files_btn.setCheckable(True)
+        self.rail_files_btn.setFixedHeight(46)
+        self.rail_files_btn.setToolTip("图片列表与进度面板 (Alt+3 / Ctrl+F 搜图；再次点击已激活项可收起侧栏)")
+
+        rail_sep = QFrame()
+        rail_sep.setFrameShape(QFrame.Shape.HLine)
+        rail_sep.setStyleSheet("color: #d8dee4; margin: 2px 4px;")
+
+        self.rail_split_mode_btn = QPushButton("分栏")
+        self.rail_split_mode_btn.setObjectName("railToolBtn")
+        self.rail_split_mode_btn.setCheckable(True)
+        self.rail_split_mode_btn.setFixedHeight(28)
+        self.rail_split_mode_btn.setToolTip("在「单页聚焦（高可视列表）」与「三段同屏分栏」之间切换右侧面板视图")
+
+        self.rail_collapse_btn = QPushButton("▸")
+        self.rail_collapse_btn.setObjectName("railToolBtn")
+        self.rail_collapse_btn.setFixedHeight(28)
+        self.rail_collapse_btn.setToolTip("收起或展开右侧检查器面板 (F9 / Ctrl+\\)")
+
+        for rb in (
+            self.rail_exit_focus_btn,
+            self.rail_classes_btn,
+            self.rail_objects_btn,
+            self.rail_files_btn,
+            self.rail_split_mode_btn,
+            self.rail_collapse_btn,
+        ):
+            rb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        rail_lay.addWidget(self.rail_exit_focus_btn)
+        rail_lay.addWidget(self.rail_classes_btn)
+        rail_lay.addWidget(self.rail_objects_btn)
+        rail_lay.addWidget(self.rail_files_btn)
+        rail_lay.addWidget(rail_sep)
+        rail_lay.addWidget(self.rail_split_mode_btn)
+        rail_lay.addStretch(1)
+        rail_lay.addWidget(self.rail_collapse_btn)
+
+        body_lay.addWidget(self.main_splitter, 1)
+        body_lay.addWidget(self.side_rail)
+        root.addWidget(body_container, 1)
+
+        # 按偏好装配右侧抽屉的初始布局模式（默认单页聚焦）与展开状态
+        self._apply_sidebar_layout(persist=False)
 
         # 事件信号连接
         self.open_dir_btn.clicked.connect(self._on_pick_and_open_dir)
@@ -2046,6 +2298,23 @@ class LabelingStudioTab(QWidget):
         self.refresh_btn.clicked.connect(self._on_refresh_dir)
         self.to_dataset_btn.clicked.connect(self._on_send_to_dataset)
         self.to_review_btn.clicked.connect(self._on_send_to_review)
+
+        self.active_class_btn.clicked.connect(lambda: self._show_active_class_menu(self.active_class_btn))
+        self.focus_class_btn.clicked.connect(lambda: self._show_active_class_menu(self.focus_class_btn))
+        self.mode_badge_label.clicked.connect(self._show_mode_picker_menu)
+        self.focus_mode_btn.clicked.connect(self.toggle_focus_mode)
+        self.focus_exit_btn.clicked.connect(lambda: self.set_focus_mode(False))
+        self.rail_exit_focus_btn.clicked.connect(lambda: self.set_focus_mode(False))
+        self.focus_prev_btn.clicked.connect(self.open_prev_image)
+        self.focus_next_btn.clicked.connect(self.open_next_image)
+        self.focus_verify_btn.clicked.connect(self._verify_and_next)
+        self.toggle_sidebar_btn.clicked.connect(self.toggle_sidebar)
+        self.rail_collapse_btn.clicked.connect(self.toggle_sidebar)
+        self.rail_classes_btn.clicked.connect(lambda: self._on_rail_tab_clicked("classes"))
+        self.rail_objects_btn.clicked.connect(lambda: self._on_rail_tab_clicked("objects"))
+        self.rail_files_btn.clicked.connect(lambda: self._on_rail_tab_clicked("files"))
+        self.rail_split_mode_btn.clicked.connect(self._on_rail_split_mode_clicked)
+        self.main_splitter.splitterMoved.connect(self._on_main_splitter_moved)
 
         self.edit_mode_btn.clicked.connect(lambda: self.canvas.set_mode(AnnotationCanvasView.MODE_EDIT))
         self.draw_mode_btn.clicked.connect(lambda: self.canvas.set_mode(AnnotationCanvasView.MODE_DRAW))
@@ -2155,7 +2424,7 @@ class LabelingStudioTab(QWidget):
         return line
 
     def _init_shortcuts(self) -> None:
-        """注册带修饰键的组合快捷键并限定作用域于工作台内部（避免跨标签页串键）。"""
+        """注册带修饰键及功能键的工作台快捷键并限定作用域于工作台内部（避免跨标签页串键）。"""
         combos: list[tuple[str, Any]] = [
             ("Ctrl+S", lambda: self.save_current_annotation(force=True)),
             ("Ctrl+Z", self._undo),
@@ -2169,6 +2438,13 @@ class LabelingStudioTab(QWidget):
             ("Ctrl+-", lambda: self.canvas.zoom_by(1.0 / 1.25)),
             ("Ctrl+0", self.canvas.fit_to_window),
             ("Ctrl+1", lambda: self.canvas.set_zoom(1.0)),
+            ("F9", self.toggle_sidebar),
+            ("Ctrl+\\", self.toggle_sidebar),
+            ("F11", self.toggle_focus_mode),
+            ("Alt+1", lambda: self.activate_sidebar_tab("classes", expand=True)),
+            ("Alt+2", lambda: self.activate_sidebar_tab("objects", expand=True)),
+            ("Alt+3", lambda: self.activate_sidebar_tab("files", expand=True)),
+            ("Ctrl+F", self._focus_file_search),
         ]
         for seq, handler in combos:
             act = QAction(self)
@@ -2177,6 +2453,326 @@ class LabelingStudioTab(QWidget):
             act.triggered.connect(handler)
             self.addAction(act)
             self._scoped_actions.append(act)
+
+    # ------------------------------------------------------------------
+    # 画布空间最大化：可折叠双态检查器、专注全画布模式与顶/底栏速切菜单
+    # ------------------------------------------------------------------
+    def is_focus_mode(self) -> bool:
+        """返回当前是否处于专注全画布模式 (`F11`)。"""
+        return self._focus_mode
+
+    def set_focus_mode(self, active: bool) -> None:
+        """切换专注全画布模式：进入时隐藏主工具栏、收起右侧抽屉并通知主窗口隐藏标签栏；退出时还原。"""
+        target = bool(active)
+        if target == self._focus_mode:
+            return
+        self._focus_mode = target
+        if target:
+            self._focus_prev_sidebar_visible = self._sidebar_visible
+            self.toolbar_frame.setVisible(False)
+            self.hint_info_label.setVisible(False)
+            self._focus_footer_spacer.setVisible(True)
+            self.focus_footer_bar.setVisible(True)
+            self.rail_exit_focus_btn.setVisible(True)
+            self.set_sidebar_visible(False, persist=False)
+            if self.isVisible():
+                self.canvas.show_hud_message(
+                    "专注全画布模式：按 F11 退出 · 点击右缘竖条随时唤出类/框/图面板",
+                    color="#0969da",
+                    duration_ms=2200,
+                )
+        else:
+            self.toolbar_frame.setVisible(True)
+            self.hint_info_label.setVisible(True)
+            self._focus_footer_spacer.setVisible(False)
+            self.focus_footer_bar.setVisible(False)
+            self.rail_exit_focus_btn.setVisible(False)
+            self.set_sidebar_visible(self._focus_prev_sidebar_visible, persist=False)
+        self.focus_mode_btn.blockSignals(True)
+        try:
+            self.focus_mode_btn.setChecked(target)
+        finally:
+            self.focus_mode_btn.blockSignals(False)
+        self.focus_mode_changed.emit(target)
+        QTimer.singleShot(0, self._focus_canvas_if_ready)
+
+    def toggle_focus_mode(self) -> None:
+        """一键进入或退出专注全画布模式 (`F11`)。"""
+        self.set_focus_mode(not self._focus_mode)
+
+    def is_sidebar_visible(self) -> bool:
+        """返回右侧检查器抽屉当前是否展开。"""
+        return self._sidebar_visible
+
+    def sidebar_mode(self) -> str:
+        """返回右侧检查器当前视图模式（`tabbed` 单页聚焦 / `split` 三段分栏）。"""
+        return self._sidebar_mode
+
+    def active_sidebar_tab(self) -> str:
+        """返回单页聚焦模式下当前激活的检查器页签键名（`classes` / `objects` / `files`）。"""
+        return self._active_sidebar_tab
+
+    def set_sidebar_visible(self, visible: bool, *, persist: bool = True) -> None:
+        """展开或收起右侧检查器抽屉，并自动记住抽屉宽度以便再次展开时精确还原。"""
+        target = bool(visible)
+        if not target and self.side_drawer.isVisible():
+            cur_sizes = self.main_splitter.sizes()
+            if len(cur_sizes) >= 2 and cur_sizes[1] >= self.side_drawer.minimumWidth():
+                self._saved_sidebar_width = int(cur_sizes[1])
+        self._sidebar_visible = target
+        self.side_drawer.setVisible(target)
+        if target:
+            total_w = max(self.main_splitter.width(), 1200)
+            drawer_w = max(
+                self.side_drawer.minimumWidth(),
+                min(self.side_drawer.maximumWidth(), int(self._saved_sidebar_width)),
+            )
+            self.main_splitter.setSizes([max(200, total_w - drawer_w), drawer_w])
+        self._sync_side_rail_visuals()
+        if persist and not self._focus_mode:
+            self._persist_sidebar_layout()
+
+    def toggle_sidebar(self) -> None:
+        """一键收起或展开右侧检查器抽屉 (`F9` / `Ctrl+\\`)。"""
+        self.set_sidebar_visible(not self._sidebar_visible, persist=not self._focus_mode)
+
+    def set_sidebar_mode(self, mode: str, *, persist: bool = True) -> None:
+        """切换右侧检查器布局模式（`tabbed` 单页聚焦 / `split` 三段同屏分栏），无损复用三张卡片。"""
+        norm = normalize_workbench_sidebar_mode(mode)
+        if norm == self._sidebar_mode and self._is_sidebar_cards_mounted():
+            self._sync_side_rail_visuals()
+            return
+        self._sidebar_mode = norm
+        self._apply_sidebar_layout(persist=persist)
+
+    def activate_sidebar_tab(
+        self, tab_key: str, *, expand: bool = True, persist: bool = True
+    ) -> None:
+        """激活指定检查器页签（`classes` / `objects` / `files`）；可选同时展开抽屉。"""
+        norm = normalize_workbench_sidebar_tab(tab_key)
+        self._active_sidebar_tab = norm
+        if self._sidebar_mode == WORKBENCH_SIDEBAR_MODE_TABBED:
+            idx = ("classes", "objects", "files").index(norm)
+            self._tabbed_side_stack.setCurrentIndex(idx)
+        if expand and not self._sidebar_visible:
+            self.set_sidebar_visible(True, persist=persist and not self._focus_mode)
+        else:
+            self._sync_side_rail_visuals()
+            if persist and not self._focus_mode:
+                self._persist_sidebar_layout()
+
+    def _focus_file_search(self) -> None:
+        """快捷键 `Ctrl+F`：展开右侧栏切至图片面板并聚焦文件名搜索输入框。"""
+        self.activate_sidebar_tab("files", expand=True, persist=not self._focus_mode)
+        self.file_search.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.file_search.selectAll()
+
+    def _on_rail_tab_clicked(self, tab_key: str) -> None:
+        """点击最右缘竖条页签：单页模式下再次点击已展开的当前项可一键折叠侧栏，否则展开并切换。"""
+        norm = normalize_workbench_sidebar_tab(tab_key)
+        if (
+            self._sidebar_mode == WORKBENCH_SIDEBAR_MODE_TABBED
+            and self._sidebar_visible
+            and self._active_sidebar_tab == norm
+        ):
+            self.set_sidebar_visible(False, persist=not self._focus_mode)
+            return
+        self.activate_sidebar_tab(norm, expand=True, persist=not self._focus_mode)
+        if self._sidebar_mode == WORKBENCH_SIDEBAR_MODE_SPLIT:
+            target_map = {
+                "classes": self.unique_label_list,
+                "objects": self.shape_list,
+                "files": self.file_list,
+            }
+            target_w = target_map.get(norm)
+            if target_w is not None:
+                target_w.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _on_rail_split_mode_clicked(self) -> None:
+        """切换右侧检查器「单页聚焦」与「三段同屏分栏」视图；若侧栏已折叠则自动展开。"""
+        next_mode = (
+            WORKBENCH_SIDEBAR_MODE_SPLIT
+            if self._sidebar_mode != WORKBENCH_SIDEBAR_MODE_SPLIT
+            else WORKBENCH_SIDEBAR_MODE_TABBED
+        )
+        if not self._sidebar_visible:
+            self._sidebar_visible = True
+        self.set_sidebar_mode(next_mode, persist=not self._focus_mode)
+
+    def _on_main_splitter_moved(self, _pos: int, _index: int) -> None:
+        if self._sidebar_visible and self.side_drawer.isVisible():
+            sizes = self.main_splitter.sizes()
+            if len(sizes) >= 2 and sizes[1] >= self.side_drawer.minimumWidth():
+                self._saved_sidebar_width = int(sizes[1])
+
+    def _is_sidebar_cards_mounted(self) -> bool:
+        if self._sidebar_mode == WORKBENCH_SIDEBAR_MODE_SPLIT:
+            return self.right_splitter.count() == 3
+        return all(lay.count() == 1 for _w, lay in self._tab_slots.values())
+
+    def _apply_sidebar_layout(self, *, persist: bool = False) -> None:
+        """按当前 `_sidebar_mode` 将类别/目标框/图片三张卡片挂载至单页栈或三段垂直分割器。"""
+        cards: tuple[tuple[str, QFrame], ...] = (
+            ("classes", self._cls_card),
+            ("objects", self._obj_card),
+            ("files", self._file_card),
+        )
+        is_split = self._sidebar_mode == WORKBENCH_SIDEBAR_MODE_SPLIT
+        if is_split:
+            for idx, (_key, card) in enumerate(cards):
+                card.setProperty("splitCard", idx < len(cards) - 1)
+                self.right_splitter.addWidget(card)
+                card.show()
+                st = card.style()
+                if st is not None:
+                    st.unpolish(card)
+                    st.polish(card)
+            self.right_splitter.setSizes([155, 200, 330])
+            self._side_mode_stack.setCurrentWidget(self.right_splitter)
+        else:
+            for key, card in cards:
+                card.setProperty("splitCard", False)
+                _slot_w, slot_lay = self._tab_slots[key]
+                if slot_lay.indexOf(card) < 0:
+                    slot_lay.addWidget(card, 1)
+                card.show()
+                st = card.style()
+                if st is not None:
+                    st.unpolish(card)
+                    st.polish(card)
+            tab_idx = ("classes", "objects", "files").index(self._active_sidebar_tab)
+            self._tabbed_side_stack.setCurrentIndex(tab_idx)
+            self._side_mode_stack.setCurrentWidget(self._tabbed_side_stack)
+
+        self.set_sidebar_visible(self._sidebar_visible, persist=persist)
+
+    def _sync_side_rail_visuals(self) -> None:
+        """同步顶栏侧栏开关、右缘竖条页签激活态、分栏态与收起箭头方向。"""
+        is_split = self._sidebar_mode == WORKBENCH_SIDEBAR_MODE_SPLIT
+        for btn, key in (
+            (self.rail_classes_btn, "classes"),
+            (self.rail_objects_btn, "objects"),
+            (self.rail_files_btn, "files"),
+        ):
+            btn.blockSignals(True)
+            try:
+                btn.setChecked(self._sidebar_visible and (is_split or self._active_sidebar_tab == key))
+            finally:
+                btn.blockSignals(False)
+        self.rail_split_mode_btn.blockSignals(True)
+        try:
+            self.rail_split_mode_btn.setChecked(is_split)
+            self.rail_split_mode_btn.setText("单页" if is_split else "分栏")
+        finally:
+            self.rail_split_mode_btn.blockSignals(False)
+        self.rail_collapse_btn.setText("▸" if self._sidebar_visible else "◂")
+        self.toggle_sidebar_btn.blockSignals(True)
+        try:
+            self.toggle_sidebar_btn.setChecked(self._sidebar_visible)
+        finally:
+            self.toggle_sidebar_btn.blockSignals(False)
+
+    def _persist_sidebar_layout(self) -> None:
+        """将当前侧栏展开态、布局模式与当前页签写回全局配置存储（避免触发重入循环）。"""
+        if self._applying_layout_prefs:
+            return
+        self._applying_layout_prefs = True
+        try:
+            self.settings_store.update(
+                workbench_sidebar_visible=bool(self._sidebar_visible),
+                workbench_sidebar_mode=self._sidebar_mode,
+                workbench_sidebar_tab=self._active_sidebar_tab,
+            )
+        finally:
+            self._applying_layout_prefs = False
+
+    def _refresh_side_rail_badges(self) -> None:
+        """刷新右缘竖条上类别数、当前图目标框数与图片序号的实时计数徽标。"""
+        cls_cnt = len(self._classes)
+        box_cnt = len(self._doc.boxes) if self._doc is not None else 0
+        total_imgs = len(self._filtered_images)
+        cur_pos = self.file_list.currentRow() + 1 if self.file_list.currentRow() >= 0 else 0
+        self.rail_classes_btn.setText(f"类\n{cls_cnt}")
+        self.rail_objects_btn.setText(f"框\n{box_cnt}")
+        if total_imgs > 0:
+            self.rail_files_btn.setText(f"图\n{cur_pos}")
+            self.focus_progress_label.setText(f"{cur_pos}/{total_imgs}")
+        else:
+            self.rail_files_btn.setText("图\n0")
+            self.focus_progress_label.setText("0/0")
+
+    def _refresh_active_class_button(self) -> None:
+        """同步顶栏与专注模式底栏的「当前绘制类别」速切胶囊图标、文本与完整提示。"""
+        active = self._active_label.strip()
+        if active and active in self._classes:
+            idx = self._classes.index(active)
+            prefix = f"{idx + 1}." if idx < 9 else ""
+            raw_text = f"{prefix}{active}"
+            icon = _make_color_icon(label_color_rgb(active), size=11)
+            tip = f"当前绘制类别：{raw_text}（点击快速切换；改选中框类别请按数字键 1-9 或 C）"
+            for btn in (self.active_class_btn, self.focus_class_btn):
+                max_text_w = max(44, btn.maximumWidth() - 40)
+                elided = btn.fontMetrics().elidedText(
+                    raw_text, Qt.TextElideMode.ElideRight, max_text_w
+                )
+                btn.setIcon(icon)
+                btn.setIconSize(QSize(11, 11))
+                btn.setText(f"{elided}▾")
+                btn.setToolTip(tip)
+        else:
+            for btn in (self.active_class_btn, self.focus_class_btn):
+                btn.setIcon(QIcon())
+                btn.setText("类别▾")
+                btn.setToolTip("当前尚未设置绘制类别（点击可快速搜索或打开类别清单面板）")
+
+    def _show_active_class_menu(self, anchor_btn: QPushButton) -> None:
+        """在顶栏或专注底栏类别胶囊处弹出快捷类别切换菜单（侧栏收起时也能流畅切类）。"""
+        menu = QMenu(self)
+        if self._classes:
+            counts = self._current_class_counts()
+            for idx, cls_name in enumerate(self._classes):
+                shortcut_tag = f"[{idx + 1}] " if idx < 9 else ""
+                cnt = counts.get(cls_name, 0)
+                cnt_suffix = f"  ({cnt})" if cnt > 0 else ""
+                act = menu.addAction(
+                    _make_color_icon(label_color_rgb(cls_name), size=12),
+                    f"{shortcut_tag}{cls_name}{cnt_suffix}",
+                )
+                act.setCheckable(True)
+                act.setChecked(cls_name == self._active_label)
+                act.triggered.connect(lambda _c=False, name=cls_name: self._set_active_class(name))
+            menu.addSeparator()
+        search_act = menu.addAction("可搜索类别选择器 (C)...")
+        search_act.triggered.connect(self._open_quick_class_picker)
+        manage_act = menu.addAction("打开右侧类别管理面板 (Alt+1)")
+        manage_act.triggered.connect(lambda: self.activate_sidebar_tab("classes", expand=True))
+        # 底栏胶囊向上弹出，顶栏胶囊向下弹出
+        if anchor_btn is self.focus_class_btn:
+            hint_h = menu.sizeHint().height()
+            pos = anchor_btn.mapToGlobal(QPoint(0, -hint_h))
+        else:
+            pos = anchor_btn.mapToGlobal(QPoint(0, anchor_btn.height()))
+        menu.exec(pos)
+
+    def _show_mode_picker_menu(self) -> None:
+        """点击底栏模式徽章弹出快速模式切换菜单（便于专注全画布模式下鼠标切模式）。"""
+        menu = QMenu(self)
+        cur_mode = self.canvas.mode()
+        items = (
+            (AnnotationCanvasView.MODE_EDIT, "编辑模式 (E)"),
+            (AnnotationCanvasView.MODE_DRAW, "画矩形框模式 (R / W)"),
+            (AnnotationCanvasView.MODE_SAM_POINT, "SAM 点选标注模式 (Q)"),
+            (AnnotationCanvasView.MODE_PAN, "抓手平移模式 (H)"),
+        )
+        for mode_key, label in items:
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(cur_mode == mode_key)
+            if mode_key == AnnotationCanvasView.MODE_SAM_POINT and self._doc is None:
+                act.setEnabled(False)
+            act.triggered.connect(lambda _c=False, mk=mode_key: self.canvas.set_mode(mk))
+        hint_h = menu.sizeHint().height()
+        menu.exec(self.mode_badge_label.mapToGlobal(QPoint(0, -hint_h)))
 
     def _set_shortcuts_active(self, active: bool) -> None:
         """同步工作台快捷键启停状态：切离工作台标签页时停用，防止任何情况下误触。"""
@@ -2512,8 +3108,36 @@ class LabelingStudioTab(QWidget):
         finally:
             self.prompt_label_after_draw_chk.blockSignals(False)
         set_custom_label_colors(prefs.workbench_class_colors)
+        if not self._applying_layout_prefs:
+            self._applying_layout_prefs = True
+            try:
+                desired_mode = normalize_workbench_sidebar_mode(prefs.workbench_sidebar_mode)
+                desired_tab = normalize_workbench_sidebar_tab(prefs.workbench_sidebar_tab)
+                desired_vis = bool(prefs.workbench_sidebar_visible)
+                if self._focus_mode:
+                    self._focus_prev_sidebar_visible = desired_vis
+                    self._active_sidebar_tab = desired_tab
+                    if desired_mode != self._sidebar_mode:
+                        self._sidebar_mode = desired_mode
+                        self._apply_sidebar_layout(persist=False)
+                    else:
+                        self._sync_side_rail_visuals()
+                else:
+                    need_relayout = (
+                        desired_mode != self._sidebar_mode
+                        or desired_tab != self._active_sidebar_tab
+                        or desired_vis != self._sidebar_visible
+                    )
+                    if need_relayout:
+                        self._sidebar_mode = desired_mode
+                        self._active_sidebar_tab = desired_tab
+                        self._sidebar_visible = desired_vis
+                        self._apply_sidebar_layout(persist=False)
+            finally:
+                self._applying_layout_prefs = False
         self._refresh_new_class_color_button()
         self._refresh_class_counts()
+        self._refresh_active_class_button()
         self._refresh_shape_list(
             selected_idx=self.canvas.selected_index(),
             selected_indices=self.canvas.selected_indices(),
@@ -3161,6 +3785,7 @@ class LabelingStudioTab(QWidget):
             self.progress_bar.setRange(0, 1)
             self.progress_bar.setValue(0)
             self.progress_bar.setToolTip("")
+            self._refresh_side_rail_badges()
             return
         labeled = sum(1 for s in self._status_map.values() if s.status_key == "labeled")
         empty = sum(1 for s in self._status_map.values() if s.status_key == "empty")
@@ -3183,6 +3808,7 @@ class LabelingStudioTab(QWidget):
         if unlabeled:
             parts.append(f"未标 {unlabeled}")
         self.progress_summary_label.setText(" · ".join(parts))
+        self._refresh_side_rail_badges()
 
     def _refresh_review_banner(self) -> None:
         if self._doc is None:
@@ -3235,6 +3861,7 @@ class LabelingStudioTab(QWidget):
         self._sync_audit_filter_option(flagged)
 
         if flagged > 0:
+            self.activate_sidebar_tab("files", expand=True, persist=False)
             self.audit_summary_label.setText(
                 f"反查异常 {flagged} 张（漏{result.total_missing} 错类{result.total_wrong_label} "
                 f"误标{result.total_spurious} 偏移{result.total_misaligned}）"
@@ -3445,14 +4072,14 @@ class LabelingStudioTab(QWidget):
         )
         if self._dirty:
             self.save_state_label.setText("未保存*")
-            self.save_state_label.setStyleSheet("border: none; color: #cf222e; font-weight: 600; font-size: 12px;")
+            self.save_state_label.setStyleSheet("border: none; color: #cf222e; font-weight: 600; font-size: 11px;")
         elif self._doc.has_json_file:
             mark = "已复核 ✓" if self._doc.is_verified else "已保存"
             self.save_state_label.setText(mark)
-            self.save_state_label.setStyleSheet("border: none; color: #1a7f37; font-size: 12px;")
+            self.save_state_label.setStyleSheet("border: none; color: #1a7f37; font-size: 11px;")
         else:
             self.save_state_label.setText("未生成 .json")
-            self.save_state_label.setStyleSheet("border: none; color: #57606a; font-size: 12px;")
+            self.save_state_label.setStyleSheet("border: none; color: #57606a; font-size: 11px;")
 
     def _refresh_action_states(self) -> None:
         has_img = self._doc is not None
@@ -3488,8 +4115,11 @@ class LabelingStudioTab(QWidget):
         self.redo_btn.setEnabled(len(self._redo_stack) > 0)
         self.save_btn.setEnabled(has_img)
         self.verify_next_btn.setEnabled(has_img)
+        self.focus_verify_btn.setEnabled(has_img)
         self.prev_img_btn.setEnabled(len(self._filtered_images) > 1)
         self.next_img_btn.setEnabled(len(self._filtered_images) > 1)
+        self.focus_prev_btn.setEnabled(len(self._filtered_images) > 1)
+        self.focus_next_btn.setEnabled(len(self._filtered_images) > 1)
         self.jump_index_edit.setEnabled(len(self._filtered_images) > 0)
         self.next_unlabeled_btn.setEnabled(len(self._filtered_images) > 0)
         self.health_check_btn.setEnabled(len(self._all_images) > 0)
@@ -3577,6 +4207,8 @@ class LabelingStudioTab(QWidget):
                 self.unique_label_list.setCurrentRow(active_row)
         finally:
             self._syncing_lists = False
+        self._refresh_active_class_button()
+        self._refresh_side_rail_badges()
 
     def _on_add_class_from_input(self) -> None:
         name = self.new_class_edit.text().strip()
@@ -3767,6 +4399,7 @@ class LabelingStudioTab(QWidget):
         if 0 <= row < len(self._classes):
             self._active_label = self._classes[row]
             self.canvas.set_active_label(self._active_label)
+            self._refresh_active_class_button()
 
     def _on_class_double_clicked(self, item: QListWidgetItem) -> None:
         cls_name = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
@@ -5429,7 +6062,7 @@ class LabelingStudioTab(QWidget):
             if locked_cnt > 0:
                 suffix_parts.append(f"锁{locked_cnt}")
             extra_title = f" · {'/'.join(suffix_parts)}" if suffix_parts else ""
-            self.obj_title_label.setText(f"当前图目标框 ({len(boxes)}{extra_title})")
+            self.obj_title_label.setText(f"目标框 ({len(boxes)}{extra_title})")
             for idx, b in enumerate(boxes):
                 score_part = f" · {b.score:.2f}" if b.score is not None else ""
                 size_part = f" [{int(round(b.width))}×{int(round(b.height))}]"
@@ -5490,6 +6123,7 @@ class LabelingStudioTab(QWidget):
             self._syncing_lists = False
         self._refresh_box_detail(selected_idx)
         self._refresh_box_visibility_controls()
+        self._refresh_side_rail_badges()
 
     def _refresh_box_detail(self, idx: int) -> None:
         sel_indices = self.canvas.selected_indices()
@@ -7393,7 +8027,7 @@ class LabelingStudioTab(QWidget):
         if is_draw:
             self.mode_badge_label.setText("模式: 画框 (拖/两点 · Esc退出)")
             self.mode_badge_label.setStyleSheet(
-                "border: none; color: #cf222e; font-weight: 600; font-size: 12px;"
+                "border: none; color: #cf222e; font-weight: 600; font-size: 11px;"
             )
             if self.isVisible() and self._doc is not None:
                 self.canvas.show_hud_message(
@@ -7402,7 +8036,7 @@ class LabelingStudioTab(QWidget):
         elif is_sam_point:
             self.mode_badge_label.setText("模式: SAM点选 (左前景/右排除 · Enter落框)")
             self.mode_badge_label.setStyleSheet(
-                "border: none; color: #0d9488; font-weight: 600; font-size: 12px;"
+                "border: none; color: #0d9488; font-weight: 600; font-size: 11px;"
             )
             if self.isVisible() and self._doc is not None:
                 self.canvas.show_hud_message(
@@ -7414,7 +8048,7 @@ class LabelingStudioTab(QWidget):
         elif is_pan:
             self.mode_badge_label.setText("模式: 抓手平移 (Esc返回)")
             self.mode_badge_label.setStyleSheet(
-                "border: none; color: #9a6700; font-weight: 600; font-size: 12px;"
+                "border: none; color: #9a6700; font-weight: 600; font-size: 11px;"
             )
             if self.isVisible() and self._doc is not None:
                 self.canvas.show_hud_message(
@@ -7423,7 +8057,7 @@ class LabelingStudioTab(QWidget):
         else:
             self.mode_badge_label.setText("模式: 编辑")
             self.mode_badge_label.setStyleSheet(
-                "border: none; color: #0969da; font-weight: 600; font-size: 12px;"
+                "border: none; color: #0969da; font-weight: 600; font-size: 11px;"
             )
             if self.isVisible() and self._doc is not None:
                 self.canvas.show_hud_message(
