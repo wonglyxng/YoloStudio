@@ -4013,8 +4013,10 @@ class LabelingStudioTab(QWidget):
         )
         self.progress_summary_label.setText(
             f"<span style='color:#24292f;font-size:12px;font-weight:700;'>{done_count}</span>"
-            f"<span style='color:#57606a;font-size:11px;'>/{total}张 · </span>"
-            f"<span style='color:#0550ae;font-size:11px;font-weight:700;'>{total_boxes}</span>"
+            f"<span style='color:#57606a;font-size:11px;'>/</span>"
+            f"<span style='color:#24292f;font-size:12px;font-weight:700;'>{total}</span>"
+            f"<span style='color:#57606a;font-size:11px;'>张 · </span>"
+            f"<span style='color:#0550ae;font-size:12px;font-weight:700;'>{total_boxes}</span>"
             f"<span style='color:#57606a;font-size:11px;'>框</span>"
         )
 
@@ -4050,34 +4052,39 @@ class LabelingStudioTab(QWidget):
         else:
             self.status_pills_widget.setVisible(False)
 
-        # 3) 跳转行左侧当前序号指示（清晰加粗当前序数）
+        # 3) 跳转行左侧当前序号指示（当前序数与总张数统一加粗）
         pos = self.file_list.currentRow() + 1 if self.file_list.currentRow() >= 0 else 0
         shown = len(self._filtered_images)
         if shown == total:
             self.current_pos_label.setText(
-                f"第 <span style='color:#24292f;font-weight:700;'>{pos}</span> / {total} 张"
+                f"第 <span style='color:#24292f;font-weight:700;'>{pos}</span>"
+                f" / <span style='color:#24292f;font-weight:700;'>{total}</span> 张"
             )
         else:
             self.current_pos_label.setText(
-                f"筛 <span style='color:#0550ae;font-weight:700;'>{pos}</span>/{shown} (共{total})"
+                f"筛 <span style='color:#0550ae;font-weight:700;'>{pos}</span>"
+                f"/<span style='color:#24292f;font-weight:700;'>{shown}</span>"
+                f" (共<span style='color:#24292f;font-weight:700;'>{total}</span>)"
             )
 
         # 4) 底栏常驻总进度徽章（收起侧栏 / 切至目标框或类别页签 / 专注模式下随时一眼可见）
         done_html = (
             f"已标 <span style='color:#1a7f37;font-weight:700;'>{done_count}</span>"
-            f"<span style='color:#57606a;'>/{total}</span>"
+            f"<span style='color:#57606a;'>/</span>"
+            f"<span style='color:#24292f;font-weight:700;'>{total}</span>"
             f" <span style='color:{pct_color};font-weight:700;'>({pct}%)</span>"
         )
         extra_tail = ""
         if review > 0:
             extra_tail = f" · <span style='color:#9a6700;font-weight:700;'>待核 {review}</span>"
         elif unlabeled > 0:
-            extra_tail = f" · <span style='color:#24292f;font-weight:600;'>未标 {unlabeled}</span>"
+            extra_tail = f" · <span style='color:#24292f;font-weight:700;'>未标 {unlabeled}</span>"
         if self._focus_mode:
             self.footer_progress_label.setText(f"{done_html}{extra_tail}")
         else:
             self.footer_progress_label.setText(
-                f"图 <span style='color:#24292f;font-weight:700;'>{pos}</span>/{shown} · "
+                f"图 <span style='color:#24292f;font-weight:700;'>{pos}</span>"
+                f"/<span style='color:#24292f;font-weight:700;'>{shown}</span> · "
                 f"{done_html}{extra_tail}"
             )
         self.footer_progress_label.setToolTip(detail_tip + "\n（点击展开右侧图片列表面板）")

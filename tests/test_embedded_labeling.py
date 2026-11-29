@@ -4720,8 +4720,9 @@ def test_workbench_canvas_maximization_dockable_sidebar_and_focus_mode(
         assert not tab.focus_class_btn.icon().isNull()
         assert "完成" in tab.progress_percent_label.text()
         assert "50%" in tab.progress_percent_label.text()
-        assert "1" in tab.progress_summary_label.text() and "/2张" in tab.progress_summary_label.text()
-        assert "2" in tab.progress_summary_label.text() and "框" in tab.progress_summary_label.text()
+        assert ">1<" in tab.progress_summary_label.text() and ">2<" in tab.progress_summary_label.text()
+        assert "张" in tab.progress_summary_label.text() and "框" in tab.progress_summary_label.text()
+        assert "font-weight:700;'>2<" in tab.current_pos_label.text()
         assert tab.progress_summary_label.geometry().bottom() < tab.jump_index_edit.geometry().top()
         assert tab.footer_progress_label.isVisible() is True
         assert "50%" in tab.footer_progress_label.text()
