@@ -4705,12 +4705,21 @@ def test_workbench_canvas_maximization_dockable_sidebar_and_focus_mode(
         assert (m1.left(), m1.top(), m1.right(), m1.bottom()) == (2, 2, 2, 0)
         assert win.tabs.property("workbenchEdge") is True
 
+        # 顶栏按钮标注快捷键、「打开目录」未开目录时高亮强调并在打开目录后切换柔和强调态
+        assert tab.focus_mode_btn.text() == "专注(F11)"
+        assert tab.toggle_sidebar_btn.text() == "侧栏(F9)"
+        assert tab.open_dir_btn.property("hasDir") is False
+        assert not tab.open_dir_btn.icon().isNull()
+
         assert tab.open_directory(frames_dir) is True
         qt_app.processEvents()
 
-        # 顶栏当前类别胶囊与右缘计数竖轨实时同步
-        assert "player" in tab.active_class_btn.toolTip()
-        assert not tab.active_class_btn.icon().isNull()
+        # 打开目录后「打开目录」切换已开目录强调态；专注底栏类别按钮与右缘计数竖轨实时同步；进度与跳转分两行不遮挡
+        assert tab.open_dir_btn.property("hasDir") is True
+        assert "player" in tab.focus_class_btn.toolTip()
+        assert not tab.focus_class_btn.icon().isNull()
+        assert "完成" in tab.progress_percent_label.text()
+        assert tab.progress_summary_label.geometry().bottom() < tab.jump_index_edit.geometry().top()
         assert "类\n2" == tab.rail_classes_btn.text()
         assert "框\n2" == tab.rail_objects_btn.text()
         assert "图\n1" == tab.rail_files_btn.text()
