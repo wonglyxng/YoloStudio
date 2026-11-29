@@ -27,7 +27,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from yolo_studio._version import __version__
+from yolo_studio._version import __version__, format_version_display
 
 
 def _cmd_extract(args: argparse.Namespace) -> int:
@@ -351,7 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-V",
         "--version",
         action="version",
-        version=f"YoloStudio v{__version__}",
+        version=f"YoloStudio {format_version_display(include_commit=True)}",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

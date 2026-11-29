@@ -29,7 +29,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-from yolo_studio._version import __version__
+from yolo_studio._version import __version__, format_version_display
 
 WORKSPACE_ENV_VAR = "YOLO_STUDIO_WORKSPACE"
 _IN_RUNTIME_EXCEPTHOOK = False
@@ -142,7 +142,9 @@ def report_startup_crash(
         log_dir = base / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_file = log_dir / "startup_crash.log"
-        log_file.write_text(formatted, encoding="utf-8")
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        header = f"===== {stamp} (YoloStudio {format_version_display(include_commit=True)}) =====\n"
+        log_file.write_text(header + formatted, encoding="utf-8")
     except OSError:
         log_file = None
 
@@ -190,7 +192,9 @@ def install_runtime_excepthook(
             log_file = log_dir / "runtime_error.log"
             stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             with log_file.open("a", encoding="utf-8") as f:
-                f.write(f"\n===== {stamp} (YoloStudio v{__version__}) =====\n{formatted}\n")
+                f.write(
+                    f"\n===== {stamp} (YoloStudio {format_version_display(include_commit=True)}) =====\n{formatted}\n"
+                )
         except OSError:
             log_file = None
 

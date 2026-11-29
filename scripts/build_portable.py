@@ -228,6 +228,50 @@ class BuildConfig:
 VERSION_FILE_REL = Path("src") / "yolo_studio" / "_version.py"
 SEMVER_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$")
 
+# Git 提交语义化自动版本判定正则（方案 3-A：兼容中文动宾短语与 Conventional Commits）
+_RELEASE_COMMIT_SUBJECT_RE = re.compile(
+    r"^(?:升级项目版本号至\s+v?\d+\.\d+\.\d+|发布版本\s+v?\d+\.\d+\.\d+|chore\(release\)\s*:|release\s*:)",
+    re.IGNORECASE,
+)
+_MAJOR_SUBJECT_RE = re.compile(
+    r"(?:[\[【]\s*major\s*[\]】]|^[a-zA-Z]+(?:\([^)]*\))?!:)",
+    re.IGNORECASE,
+)
+_MAJOR_BODY_RE = re.compile(
+    r"(?:^|\n)\s*(?:BREAKING[\s-]CHANGE|不兼容变更)\s*[:：]",
+    re.IGNORECASE,
+)
+_MINOR_SUBJECT_RE = re.compile(
+    r"(?:[\[【]\s*minor\s*[\]】]"
+    r"|^feat(?:\([^)]*\))?:"
+    r"|^(?:新增|支持|接入|重构|引入|实现|集成|升级架构|替换并|以.+替代)"
+    r"|(?:[，,；;]\s*|[并且])(?:新增|支持|接入|重构|引入|实现|集成))",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class AutoVersionPlan:
+    """基于 Git 提交历史自动推算出的语义化版本递增方案。
+
+    关键字段说明：
+        `current_version`：推算前单一版本源中的语义化版本号（如 `1.0.3`）。
+        `next_version`：推算得到的目标版本号（无新业务提交时与 `current_version` 相同）。
+        `bump_kind`：递增级别，取值 `"none"`、`"patch"`、`"minor"` 或 `"major"`。
+        `base_ref`：用于划定增量提交窗口的 Git 锚点（优先最近可达 `vX.Y.Z` 标签，无标签时回退上次修改 `_version.py` 的提交）。
+        `head_commit`：当前 `HEAD` 短哈希（用于写入 `_version.__git_commit__` 以便 CLI 与日志精准溯源）。
+        `commits`：基线之后纳入判定的有效业务提交列表 `(短哈希, 标题)`（已剔除纯版本号升级提交）。
+        `reason`：面向发布者的中文决策依据摘要。
+    """
+
+    current_version: str
+    next_version: str
+    bump_kind: str
+    base_ref: str | None
+    head_commit: str
+    commits: tuple[tuple[str, str], ...]
+    reason: str
+
 
 def read_project_version(repo_root: Path) -> str:
     """从仓库单一版本源 `src/yolo_studio/_version.py` 解析项目版本号；缺失或格式非法时抛出 `RuntimeError`。"""
@@ -244,8 +288,22 @@ def read_project_version(repo_root: Path) -> str:
     return version
 
 
-def write_project_version(repo_root: Path, new_version: str) -> str:
-    """校验并将新版本号写回单一版本源 `src/yolo_studio/_version.py`，返回规范化后的版本号字符串。"""
+def read_project_git_commit(repo_root: Path) -> str:
+    """从单一版本源 `src/yolo_studio/_version.py` 解析 `__git_commit__` 字段；缺失时返回空字符串。"""
+    version_file = repo_root / VERSION_FILE_REL
+    if not version_file.is_file():
+        return ""
+    content = version_file.read_text(encoding="utf-8")
+    match = re.search(r'^__git_commit__\s*=\s*"([^"]*)"', content, re.MULTILINE)
+    return match.group(1).strip() if match else ""
+
+
+def write_project_version(
+    repo_root: Path,
+    new_version: str,
+    git_commit: str | None = None,
+) -> str:
+    """校验并将新版本号（及可选 `__git_commit__` 短哈希）写回单一版本源，返回规范化后的版本号字符串。"""
     cleaned = new_version.strip().lstrip("vV")
     if not SEMVER_PATTERN.match(cleaned):
         raise ValueError(f"版本号格式不合法（需为 X.Y.Z，例如 0.3.1）: {new_version}")
@@ -260,26 +318,233 @@ def write_project_version(repo_root: Path, new_version: str) -> str:
     )
     if count != 1:
         raise RuntimeError(f"未能在 {version_file} 中定位 __version__ 赋值行")
+
+    if git_commit is not None:
+        safe_commit = re.sub(r"[^0-9A-Za-z._-]", "", git_commit.strip())
+        updated_commit, commit_count = re.subn(
+            r'^(__git_commit__\s*=\s*)"[^"]*"',
+            rf'\g<1>"{safe_commit}"',
+            updated,
+            count=1,
+            flags=re.MULTILINE,
+        )
+        if commit_count == 1:
+            updated = updated_commit
+        else:
+            updated = re.sub(
+                r'^(__version__\s*=\s*"[^"]+"\s*)$',
+                rf'\g<1>\n__git_commit__ = "{safe_commit}"',
+                updated,
+                count=1,
+                flags=re.MULTILINE,
+            )
+
     version_file.write_text(updated, encoding="utf-8")
     return cleaned
 
 
-def bump_project_version(repo_root: Path, part: str) -> str:
-    """按语义化版本规则递增单一版本源（`patch` / `minor` / `major`）并写回文件，返回新版本号。"""
-    current = read_project_version(repo_root)
-    match = SEMVER_PATTERN.match(current)
-    assert match is not None
+def _calc_bumped_version(current: str, part: str) -> str:
+    """按语义化版本规则计算递增后的目标版本号字符串（不写入磁盘）。"""
+    match = SEMVER_PATTERN.match(current.strip())
+    if not match:
+        raise ValueError(f"当前版本号格式不合法: {current}")
     major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
     kind = part.strip().lower()
+    if kind == "none":
+        return f"{major}.{minor}.{patch}"
     if kind == "patch":
-        new_ver = f"{major}.{minor}.{patch + 1}"
-    elif kind == "minor":
-        new_ver = f"{major}.{minor + 1}.0"
-    elif kind == "major":
-        new_ver = f"{major + 1}.0.0"
+        return f"{major}.{minor}.{patch + 1}"
+    if kind == "minor":
+        return f"{major}.{minor + 1}.0"
+    if kind == "major":
+        return f"{major + 1}.0.0"
+    raise ValueError(f"不支持的版本递增类型: {part}（可选: patch / minor / major）")
+
+
+def bump_project_version(
+    repo_root: Path,
+    part: str,
+    git_commit: str | None = None,
+) -> str:
+    """按语义化版本规则递增单一版本源（`patch` / `minor` / `major`）并写回文件，返回新版本号。"""
+    current = read_project_version(repo_root)
+    new_ver = _calc_bumped_version(current, part)
+    return write_project_version(repo_root, new_ver, git_commit=git_commit)
+
+
+def _run_git_command(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    """在指定仓库目录运行只读或标签 `git` 命令，统一使用 UTF-8 编码输出。"""
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+def get_git_head_short_hash(repo_root: Path) -> str:
+    """返回仓库当前 `HEAD` 的短提交哈希（如 `7274225`）；非 Git 仓库或无提交时返回空字符串。"""
+    try:
+        res = _run_git_command(repo_root, ["rev-parse", "--short", "HEAD"])
+    except OSError:
+        return ""
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def classify_commit_bump(subject: str, body: str = "") -> str:
+    """根据单条 Git 提交标题与正文按方案 3-A 规则判定所需语义化递增级别（`major` / `minor` / `patch`）。
+
+    判定优先级：
+        1. `major`：显式标注 `[major]`、`feat!:` 等破坏性前缀，或正文含 `BREAKING CHANGE:` / `不兼容变更:`；
+        2. `minor`：显式 `[minor]`、`feat:`，或句首/分句后出现 `新增`、`支持`、`接入`、`重构` 等新特性动作词
+           （刻意避免将「修复新增按钮崩溃」这类修复语句误判为 `minor`）；
+        3. `patch`：其余常规修复、优化、文档与测试提交。
+    """
+    title = subject.strip()
+    if _MAJOR_SUBJECT_RE.search(title) or (body and _MAJOR_BODY_RE.search(body)):
+        return "major"
+    if _MINOR_SUBJECT_RE.search(title):
+        return "minor"
+    return "patch"
+
+
+def _is_version_only_commit(repo_root: Path, commit_hash: str, subject: str) -> bool:
+    """判断指定提交是否为纯版本号升级元数据提交（避免重复触发无意义版本递增）。"""
+    if _RELEASE_COMMIT_SUBJECT_RE.match(subject.strip()):
+        return True
+    res = _run_git_command(repo_root, ["diff-tree", "--no-commit-id", "--name-only", "-r", commit_hash])
+    if res.returncode != 0:
+        return False
+    changed_files = [line.strip().replace("\\", "/") for line in res.stdout.splitlines() if line.strip()]
+    return changed_files == [VERSION_FILE_REL.as_posix()]
+
+
+def _find_version_base_ref(repo_root: Path) -> str | None:
+    """定位用于计算增量提交的基线锚点：优先当前历史最近 `vX.Y.Z` 标签，无标签时回退上次修改 `_version.py` 的提交。"""
+    tag_res = _run_git_command(
+        repo_root,
+        ["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*.[0-9]*.[0-9]*"],
+    )
+    if tag_res.returncode == 0 and tag_res.stdout.strip():
+        return tag_res.stdout.strip()
+
+    ver_res = _run_git_command(
+        repo_root,
+        ["log", "-n", "1", "--format=%H", "--", VERSION_FILE_REL.as_posix()],
+    )
+    if ver_res.returncode == 0 and ver_res.stdout.strip():
+        return ver_res.stdout.strip()[:12]
+    return None
+
+
+def compute_auto_version_plan(repo_root: Path) -> AutoVersionPlan:
+    """扫描上次发版锚点至今的 Git 提交历史，自动推算语义化目标版本号与递增依据（只读不改文件）。
+
+    失败方式：
+        非 Git 仓库或无法读取 `HEAD` 时抛出 `RuntimeError`；单一版本源缺失或格式非法同样抛出 `RuntimeError`。
+    """
+    current_version = read_project_version(repo_root)
+    head_commit = get_git_head_short_hash(repo_root)
+    if not head_commit:
+        raise RuntimeError(f"无法读取 Git HEAD 提交信息（请确认 {repo_root} 为有效 Git 仓库且已有提交）。")
+
+    base_ref = _find_version_base_ref(repo_root)
+    rev_range = f"{base_ref}..HEAD" if base_ref else "HEAD"
+    log_res = _run_git_command(
+        repo_root,
+        ["log", "--no-merges", "--format=%h%x1f%s%x1f%b%x1e", rev_range],
+    )
+    if log_res.returncode != 0:
+        raise RuntimeError(f"读取 Git 提交日志失败 ({rev_range}): {log_res.stderr.strip()}")
+
+    rank = {"none": 0, "patch": 1, "minor": 2, "major": 3}
+    chosen_kind = "none"
+    trigger_commit: tuple[str, str] | None = None
+    effective_commits: list[tuple[str, str]] = []
+
+    for raw_record in log_res.stdout.split("\x1e"):
+        record = raw_record.strip()
+        if not record:
+            continue
+        parts = record.split("\x1f", 2)
+        if len(parts) < 2:
+            continue
+        short_hash = parts[0].strip()
+        subject = parts[1].strip()
+        body = parts[2] if len(parts) > 2 else ""
+        if not short_hash or not subject:
+            continue
+        if _is_version_only_commit(repo_root, short_hash, subject):
+            continue
+
+        effective_commits.append((short_hash, subject))
+        commit_kind = classify_commit_bump(subject, body)
+        if rank[commit_kind] > rank[chosen_kind]:
+            chosen_kind = commit_kind
+            trigger_commit = (short_hash, subject)
+
+    next_version = _calc_bumped_version(current_version, chosen_kind)
+    anchor_desc = f"基线 {base_ref}" if base_ref else "仓库初始提交"
+    if chosen_kind == "none":
+        reason = f"{anchor_desc} 之后无新增业务提交，保持当前版本 v{current_version} 不递增。"
     else:
-        raise ValueError(f"不支持的版本递增类型: {part}（可选: patch / minor / major）")
-    return write_project_version(repo_root, new_ver)
+        assert trigger_commit is not None
+        reason = (
+            f"{anchor_desc} 之后检测到 {len(effective_commits)} 条业务提交，"
+            f"最高级别触发 {chosen_kind}（示例: {trigger_commit[0]} {trigger_commit[1]}），"
+            f"推算版本 v{current_version} -> v{next_version}。"
+        )
+
+    return AutoVersionPlan(
+        current_version=current_version,
+        next_version=next_version,
+        bump_kind=chosen_kind,
+        base_ref=base_ref,
+        head_commit=head_commit,
+        commits=tuple(effective_commits),
+        reason=reason,
+    )
+
+
+def apply_auto_version(repo_root: Path) -> AutoVersionPlan:
+    """按 Git 提交语义推算目标版本并将版本号与当前 `HEAD` 短哈希写回单一版本源，返回完整推算方案。"""
+    plan = compute_auto_version_plan(repo_root)
+    write_project_version(repo_root, plan.next_version, git_commit=plan.head_commit)
+    return plan
+
+
+def create_release_tag(repo_root: Path, version: str, message: str = "") -> str:
+    """为当前 `HEAD` 创建附注语义化发布标签 `v<version>`；若该标签已指向当前 `HEAD` 则幂等跳过。
+
+    失败方式：
+        若同名标签已存在但指向不同提交，抛出 `RuntimeError` 防止覆盖历史发版锚点。
+    """
+    cleaned = version.strip().lstrip("vV")
+    if not SEMVER_PATTERN.match(cleaned):
+        raise ValueError(f"标签版本号格式不合法: {version}")
+    tag_name = f"v{cleaned}"
+
+    head_full = _run_git_command(repo_root, ["rev-parse", "HEAD"])
+    if head_full.returncode != 0:
+        raise RuntimeError(f"无法读取当前 Git HEAD，无法创建标签 {tag_name}")
+    head_sha = head_full.stdout.strip()
+
+    existing = _run_git_command(repo_root, ["rev-list", "-n", "1", tag_name])
+    if existing.returncode == 0 and existing.stdout.strip():
+        existing_sha = existing.stdout.strip()
+        if existing_sha == head_sha:
+            return tag_name
+        raise RuntimeError(
+            f"Git 标签 {tag_name} 已存在且指向不同提交 ({existing_sha[:7]} != 当前 HEAD {head_sha[:7]})，拒绝覆盖。"
+        )
+
+    tag_msg = message.strip() or f"发布 YoloStudio {tag_name}"
+    res = _run_git_command(repo_root, ["tag", "-a", tag_name, "-m", tag_msg])
+    if res.returncode != 0:
+        raise RuntimeError(f"创建 Git 标签 {tag_name} 失败: {res.stderr.strip()}")
+    return tag_name
 
 
 def _to_windows_four_part_version(version: str) -> str:
@@ -1186,6 +1451,12 @@ def copy_app_and_docs(repo_root: Path, bundle_root: Path) -> None:
 
     _copy_tree_filtered(repo_root / "src" / "yolo_studio", app_dir / "src" / "yolo_studio")
 
+    # 保障构建产物中的 `_version.py` 始终固化构建期 Git 短哈希，且不污染原仓库工作区
+    if (app_dir / VERSION_FILE_REL).is_file() and not read_project_git_commit(app_dir):
+        head_hash = get_git_head_short_hash(repo_root)
+        if head_hash:
+            write_project_version(app_dir, read_project_version(app_dir), git_commit=head_hash)
+
     for root_doc in ("LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "项目文档索引.md"):
         src_doc = repo_root / root_doc
         if src_doc.is_file():
@@ -1661,11 +1932,13 @@ if __name__ == "__main__":
     # 写出纯字节码 Qt 信号槽桥接模块（供已编译 .pyd 的 .connect() 运行期调用）
     write_qt_slot_bridge_pyc(bundle_root, runtime_py)
 
-    # 清空子包标记 __init__.py，顶层包仅保留单行版本导出以支持 `yolo_studio.__version__`
+    # 清空子包标记 __init__.py，顶层包仅保留版本与提交哈希导出以支持 `yolo_studio.__version__` / `__git_commit__`
     top_init = (pkg_root / "__init__.py").resolve()
     for init_file in pkg_root.rglob("__init__.py"):
         if init_file.resolve() == top_init:
-            init_file.write_text("from yolo_studio._version import __version__\n", encoding="utf-8")
+            init_file.write_text(
+                "from yolo_studio._version import __git_commit__, __version__\n", encoding="utf-8"
+            )
         else:
             init_file.write_text("", encoding="utf-8")
 
@@ -1737,7 +2010,9 @@ def apply_code_protection(config: BuildConfig, bundle_root: Path) -> None:
         )
         top_init = yolo_pkg_dir / "__init__.py"
         if top_init.is_file():
-            top_init.write_text("from yolo_studio._version import __version__\n", encoding="utf-8")
+            top_init.write_text(
+                "from yolo_studio._version import __git_commit__, __version__\n", encoding="utf-8"
+            )
         print(f"[保护] 已将 {count_core} 个核心业务模块转为无明文源码的同级 .pyc。")
 
     # 替换入口为无注释极简启动桩，并移除无需在终端暴露的工程元数据文件
@@ -2767,15 +3042,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ver_group = parser.add_mutually_exclusive_group()
     ver_group.add_argument(
+        "--auto-version",
+        action="store_true",
+        help="可选：构建前自动分析上次发版 Tag 至今的 Git 提交语义，递增单一版本源（新增/支持/重构升 minor，常规修复优化升 patch，无新提交不升号）并固化 HEAD 短哈希。",
+    )
+    ver_group.add_argument(
         "--bump",
         choices=("patch", "minor", "major"),
         default=None,
-        help="可选：构建前自动递增单一版本源 src/yolo_studio/_version.py（patch/minor/major）。",
+        help="可选：构建前手动递增单一版本源 src/yolo_studio/_version.py（patch/minor/major）并固化 HEAD 短哈希。",
     )
     ver_group.add_argument(
         "--set-version",
         default=None,
-        help="可选：构建前将单一版本源显式设置为指定语义化版本号（如 0.3.1）。",
+        help="可选：构建前将单一版本源显式设置为指定语义化版本号（如 1.1.0）并固化 HEAD 短哈希。",
+    )
+    parser.add_argument(
+        "--dry-run-version",
+        action="store_true",
+        help="仅预演输出基于 Git 提交的自动版本推算结果与依据后退出，不修改任何文件也不执行构建。",
+    )
+    parser.add_argument(
+        "--git-tag",
+        action="store_true",
+        help="构建与自检成功后，自动为当前 HEAD 创建语义化附注标签 v<版本号>（已指向当前 HEAD 时幂等跳过）。",
     )
     parser.add_argument(
         "--skip-smoke-test",
@@ -2791,14 +3081,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """命令行主入口：按需更新单一版本源、解析参数并驱动便携整合包构建或极速补丁发版。"""
+    """命令行主入口：按需自动推算或更新单一版本源、解析参数并驱动便携整合包构建或极速补丁发版。"""
     args = build_arg_parser().parse_args(argv)
-    if args.bump:
-        new_ver = bump_project_version(REPO_ROOT, args.bump)
-        print(f"[版本] 已按 {args.bump} 规则更新单一版本源 -> v{new_ver}")
+    if args.dry_run_version:
+        plan = compute_auto_version_plan(REPO_ROOT)
+        print(f"[版本预演] 当前版本: v{plan.current_version}")
+        print(f"[版本预演] 基线锚点: {plan.base_ref or '(无，从初始提交起)'}")
+        print(f"[版本预演] 当前 HEAD: {plan.head_commit}")
+        print(f"[版本预演] 有效业务提交: {len(plan.commits)} 条")
+        print(f"[版本预演] 递增级别: {plan.bump_kind} -> 目标版本: v{plan.next_version} ({plan.head_commit})")
+        print(f"[版本预演] 判定依据: {plan.reason}")
+        return 0
+
+    head_hash = get_git_head_short_hash(REPO_ROOT)
+    if args.auto_version:
+        plan = apply_auto_version(REPO_ROOT)
+        print(f"[版本] 自动版本推算完成 -> v{plan.next_version} ({plan.head_commit}) | {plan.reason}")
+    elif args.bump:
+        new_ver = bump_project_version(REPO_ROOT, args.bump, git_commit=head_hash or None)
+        print(f"[版本] 已按 {args.bump} 规则更新单一版本源 -> v{new_ver} ({head_hash or 'no-git'})")
     elif args.set_version:
-        new_ver = write_project_version(REPO_ROOT, args.set_version)
-        print(f"[版本] 已将单一版本源设置为 -> v{new_ver}")
+        new_ver = write_project_version(REPO_ROOT, args.set_version, git_commit=head_hash or None)
+        print(f"[版本] 已将单一版本源设置为 -> v{new_ver} ({head_hash or 'no-git'})")
 
     config = BuildConfig(
         repo_root=REPO_ROOT,
@@ -2828,6 +3132,11 @@ def main(argv: list[str] | None = None) -> int:
         build_patch_only(config)
     else:
         build_portable_bundle(config)
+
+    if args.git_tag:
+        built_ver = read_project_version(REPO_ROOT)
+        tag_name = create_release_tag(REPO_ROOT, built_ver)
+        print(f"[版本] 已创建或确认 Git 发布标签: {tag_name}")
     return 0
 
 

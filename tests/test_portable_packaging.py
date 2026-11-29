@@ -977,3 +977,144 @@ def test_app_logo_assets_resolution_and_splash_render(tmp_path: Path) -> None:
     assert not pm_1x.isNull() and pm_1x.width() == 508 and pm_1x.height() == 210
     assert not pm_2x.isNull() and pm_2x.width() == 1016 and pm_2x.height() == 420
     assert pm_2x.devicePixelRatio() == 2.0
+
+
+def test_classify_commit_bump_chinese_and_conventional_rules() -> None:
+    """验证 Git 提交语义分类规则对中文动宾短语、组合句式与 Conventional Commits 的准确判定。"""
+    bp = _load_build_portable_module()
+
+    # 常规修复/优化（含「修复新增按钮崩溃」边界用例）均应归为 patch
+    assert bp.classify_commit_bump("修复目标框列表在 Win11 样式下文字不可见问题") == "patch"
+    assert bp.classify_commit_bump("修复新增按钮点击后闪烁的问题") == "patch"
+    assert bp.classify_commit_bump("优化选中标注框为外侧单边描边") == "patch"
+    assert bp.classify_commit_bump("fix(gui): clamp canvas scale") == "patch"
+
+    # 新增 / 支持 / 接入 / 重构 / 组合句「并新增」「，新增」/ feat: 归为 minor
+    assert bp.classify_commit_bump("新增数据集健康体检面板与局部放大镜") == "minor"
+    assert bp.classify_commit_bump("支持添加类别预选颜色与右键修改") == "minor"
+    assert bp.classify_commit_bump("接入魔搭 SAM 3 本地权重自动发现") == "minor"
+    assert bp.classify_commit_bump("重构标注工作台全出血布局与专注模式") == "minor"
+    assert bp.classify_commit_bump("修复训练结束时 Epoch 多加 1 问题并新增独立评估指标卡片") == "minor"
+    assert bp.classify_commit_bump("强化视觉层级，新增三段语义进度卡") == "minor"
+    assert bp.classify_commit_bump("feat(labeling): add onion skin overlay") == "minor"
+    assert bp.classify_commit_bump("[minor] 调整工作流默认布局") == "minor"
+
+    # 显式破坏性标记或正文 BREAKING CHANGE 归为 major
+    assert bp.classify_commit_bump("[major] 全新 2.0 工程结构") == "major"
+    assert bp.classify_commit_bump("feat!: drop legacy workspace schema") == "major"
+    assert bp.classify_commit_bump("优化配置结构", "BREAKING CHANGE: 删除旧版 config.ini") == "major"
+    assert bp.classify_commit_bump("调整接口", "不兼容变更: 移除旧 CLI 参数") == "major"
+
+
+def test_auto_version_git_tag_anchor_and_release_tag_lifecycle(tmp_path: Path) -> None:
+    """在真实隔离 Git 仓库中验证基线 Tag 锚定、无变更不升号、patch/minor/major 推算、短哈希固化与标签创建。"""
+    import subprocess
+
+    bp = _load_build_portable_module()
+
+    repo = tmp_path / "git_ver_repo"
+    ver_file = repo / "src" / "yolo_studio" / "_version.py"
+    app_file = repo / "src" / "yolo_studio" / "app.py"
+    ver_file.parent.mkdir(parents=True)
+    ver_file.write_text('__version__ = "1.0.3"\n__git_commit__ = ""\n', encoding="utf-8")
+    app_file.write_text("VALUE = 1\n", encoding="utf-8")
+
+    def _git(*args: str) -> str:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return res.stdout.strip()
+
+    _git("init")
+    _git("config", "user.name", "Tester")
+    _git("config", "user.email", "tester@example.com")
+    _git("add", ".")
+    _git("commit", "-m", "初始化仓库")
+
+    # 1) 打基线标签 v1.0.3 后无新提交 -> bump_kind == "none"，保持 1.0.3
+    tag_103 = bp.create_release_tag(repo, "1.0.3")
+    assert tag_103 == "v1.0.3"
+    # 同提交幂等调用不报错
+    assert bp.create_release_tag(repo, "v1.0.3") == "v1.0.3"
+
+    plan_none = bp.compute_auto_version_plan(repo)
+    assert plan_none.base_ref == "v1.0.3"
+    assert plan_none.bump_kind == "none"
+    assert plan_none.next_version == "1.0.3"
+    assert plan_none.commits == ()
+
+    # 2) 新增一条纯修复提交 -> 自动推算 patch (1.0.3 -> 1.0.4)
+    app_file.write_text("VALUE = 2\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "修复新增按钮重复触发问题")
+
+    plan_patch = bp.compute_auto_version_plan(repo)
+    assert plan_patch.bump_kind == "patch"
+    assert plan_patch.next_version == "1.0.4"
+    assert len(plan_patch.commits) == 1
+    assert plan_patch.head_commit == _git("rev-parse", "--short", "HEAD")
+
+    # 3) 再追加一条「新增...」特性提交 -> 自动升级为 minor (1.0.3 -> 1.1.0)
+    app_file.write_text("VALUE = 3\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "新增标注工作台局部放大镜")
+
+    plan_minor = bp.compute_auto_version_plan(repo)
+    assert plan_minor.bump_kind == "minor"
+    assert plan_minor.next_version == "1.1.0"
+    assert len(plan_minor.commits) == 2
+
+    # 4) 执行 apply_auto_version 写回版本号与 HEAD 短哈希，并提交版本升级后再次推算应为 none
+    applied = bp.apply_auto_version(repo)
+    assert bp.read_project_version(repo) == "1.1.0"
+    assert bp.read_project_git_commit(repo) == applied.head_commit
+    _git("add", "src/yolo_studio/_version.py")
+    _git("commit", "-m", "升级项目版本号至 v1.1.0")
+    bp.create_release_tag(repo, "1.1.0")
+
+    plan_after_release = bp.compute_auto_version_plan(repo)
+    assert plan_after_release.base_ref == "v1.1.0"
+    assert plan_after_release.bump_kind == "none"
+    assert plan_after_release.next_version == "1.1.0"
+
+    # 5) 破坏性提交触发 major (1.1.0 -> 2.0.0)，且旧标签指向不同提交时 create_release_tag 应拒绝覆盖
+    app_file.write_text("VALUE = 4\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "重构配置存储", "-m", "BREAKING CHANGE: 移除旧配置文件兼容")
+    plan_major = bp.compute_auto_version_plan(repo)
+    assert plan_major.bump_kind == "major"
+    assert plan_major.next_version == "2.0.0"
+
+    with pytest.raises(RuntimeError, match="拒绝覆盖"):
+        bp.create_release_tag(repo, "1.1.0")
+
+
+def test_version_display_formatting_and_auto_version_cli_args(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 `format_version_display` 对短哈希的拼接逻辑以及 `--auto-version`/`--dry-run-version`/`--git-tag` 参数解析。"""
+    import yolo_studio._version as ver_mod
+
+    bp = _load_build_portable_module()
+
+    monkeypatch.setattr(ver_mod, "__version__", "1.1.0")
+    monkeypatch.setattr(ver_mod, "__git_commit__", "")
+    assert ver_mod.format_version_display() == "v1.1.0"
+
+    monkeypatch.setattr(ver_mod, "__git_commit__", "7274225")
+    assert ver_mod.format_version_display() == "v1.1.0 (7274225)"
+    assert ver_mod.format_version_display(include_commit=False) == "v1.1.0"
+
+    parsed = bp.build_arg_parser().parse_args(["--auto-version", "--git-tag", "--dry-run-version"])
+    assert parsed.auto_version is True
+    assert parsed.git_tag is True
+    assert parsed.dry_run_version is True
+
+    # --auto-version 与 --set-version 必须互斥
+    with pytest.raises(SystemExit):
+        bp.build_arg_parser().parse_args(["--auto-version", "--set-version", "1.2.0"])
