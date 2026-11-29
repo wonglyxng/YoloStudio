@@ -3780,8 +3780,8 @@ class LabelingStudioTab(QWidget):
             return
         cls_name = self._classes[cls_idx]
         self._set_active_class(cls_name)
-        # 点选标注模式下数字键仅切换待落框类别（同步刷新预览色与标签），避免误改此前刚落盘的框
-        if self.canvas.sam_pointing():
+        # 画框与点选标注模式下数字键仅切换待落框类别（同步刷新预览色与标签），避免误改此前选中的旧框
+        if self.canvas.drawing() or self.canvas.sam_pointing():
             return
         sel_indices = self.canvas.selected_indices()
         if self._doc is not None and sel_indices:
@@ -4436,7 +4436,8 @@ class LabelingStudioTab(QWidget):
         if self._doc.image_width > 0 and self._doc.image_height > 0:
             new_box = new_box.clamped(self._doc.image_width, self._doc.image_height)
         self._doc.boxes.append(new_box)
-        self._apply_boxes_change(selected_idx=len(self._doc.boxes) - 1)
+        # 画框完成后不自动选中新框，方便连续画框或按 1~9 切换下一框类别而不会误改刚画好的框
+        self._apply_boxes_change(selected_idx=-1)
 
     def _on_canvas_box_geometry_committed(
         self, idx: int, x1: float, y1: float, x2: float, y2: float
@@ -5223,8 +5224,8 @@ class LabelingStudioTab(QWidget):
         self._sam_point_req_id += 1
         self._pending_sam_point_request = None
         self.canvas.clear_sam_prompt(emit_signal=False)
-        new_idx = len(self._doc.boxes) - 1
-        self._apply_boxes_change(selected_idx=new_idx)
+        # SAM 点选落框后同样不自动选中新框，保持画布清爽并便于连续点标下一个目标
+        self._apply_boxes_change(selected_idx=-1)
         self.save_state_label.setText(f"已落框「{label}」（Ctrl+Z 可撤回）")
         self.canvas.show_hud_message(
             f"已通过 SAM 点选标注「{label}」· 可继续点击下一个目标",

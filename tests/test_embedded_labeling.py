@@ -349,6 +349,9 @@ def test_native_workbench_full_edit_review_undo_sam_and_unsaved_guard(
 
         tab.canvas.box_drawn.emit(200.0, 40.0, 300.0, 160.0)
         assert len(tab._doc.boxes) == 2
+        # 画框完成后不自动选中新框，避免连按数字键或 Del 误改/误删刚画好的框
+        assert tab.canvas.selected_index() == -1
+        assert tab.shape_list.selectedItems() == []
         tab.canvas.box_geometry_committed.emit(1, 210.0, 50.0, 310.0, 170.0)
         assert tab._doc.boxes[1].x1 == 210.0
 
@@ -1886,10 +1889,12 @@ def test_workbench_sam_point_mode_multi_point_commit_undo_and_escape(
         tab.canvas.set_zoom(1.0)
         qt_app.processEvents()
 
-        # 先画一个初始 player 框，用来验证点选模式下按数字键 2 不会误改已有框
+        # 先画一个初始 player 框：验证画框完成后不自动选中，再显式选中后验证点选模式下按数字键 2 不会误改旧框
         tab.canvas.box_drawn.emit(10.0, 10.0, 60.0, 60.0)
         assert tab._doc is not None and len(tab._doc.boxes) == 1
         assert tab._doc.boxes[0].label == "player"
+        assert tab.canvas.selected_index() == -1
+        tab.canvas.select_box(0, emit_signal=True)
 
         device = tab._resolve_sam_device()
         tab._sam_refiner_cache[("sam2.1_t.pt", device)] = _FakeSamPointRefiner()
@@ -1950,7 +1955,8 @@ def test_workbench_sam_point_mode_multi_point_commit_undo_and_escape(
         assert added.label == "monster"
         assert (added.x1, added.y1, added.x2, added.y2) == (110.0, 70.0, 190.0, 170.0)
         assert added.flags.get("box_refined") is True
-        # 落框后清空草稿但仍停留在点选模式，方便继续点标下一个漏标
+        # 落框后清空草稿、不自动选中新框，仍停留在点选模式方便继续点标下一个漏标
+        assert tab.canvas.selected_index() == -1
         assert tab.canvas.sam_pointing() is True
         assert tab.canvas.has_sam_prompt() is False
 
