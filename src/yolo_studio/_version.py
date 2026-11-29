@@ -8,8 +8,8 @@
     `__git_commit__` 短哈希（也可使用 `--bump` / `--set-version` 手动指定）。
 """
 
-__version__ = "1.0.3"
-__git_commit__ = ""
+__version__ = "1.1.0"
+__git_commit__ = "19df937"
 
 
 def format_version_display(include_commit: bool = True) -> str:
