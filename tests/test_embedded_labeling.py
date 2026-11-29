@@ -3952,3 +3952,93 @@ def test_workbench_dataset_health_issue_notes_and_cursor_loupe(
     finally:
         assert win.labeling_tab.prepare_for_close() is True
         win.close()
+
+
+def test_workbench_custom_class_colors_add_change_rename_and_persist(
+    qt_app: QApplication, tmp_path: Path
+) -> None:
+    """验证添加类别预选颜色、右键/API 修改与恢复默认色、重命名颜色迁移及跨会话持久化。"""
+    from yolo_studio.core.annotation_io import (
+        default_label_color_rgb,
+        has_custom_label_color,
+        label_color_rgb,
+        normalize_custom_label_colors,
+        parse_hex_rgb,
+        set_custom_label_colors,
+    )
+    from yolo_studio.gui.settings_dialog import PAGE_GENERAL, SettingsDialog
+
+    # 1) 核心颜色解析与清洗
+    assert parse_hex_rgb("#FF3366") == (255, 51, 102)
+    assert parse_hex_rgb("00aa55") == (0, 170, 85)
+    assert parse_hex_rgb("not-a-color") is None
+    assert normalize_custom_label_colors({" hero ": "#FF00AA", "": "#112233", "bad": "xyz"}) == {
+        "hero": "#ff00aa"
+    }
+
+    settings_file = tmp_path / "class_colors.ini"
+    frames_dir = tmp_path / "color_frames"
+    f0 = frames_dir / "f0.jpg"
+    _write_sample_frame(f0, (320, 240))
+
+    s1 = QSettings(str(settings_file), QSettings.Format.IniFormat)
+    win = MainWindow(workspace_root=tmp_path, lazy_init=True, settings=s1)
+    win.show()
+    QTest.qWaitForWindowExposed(win)
+    qt_app.processEvents()
+    try:
+        tab = win.labeling_tab
+        win.tabs.setCurrentWidget(tab)
+        assert tab.open_directory(frames_dir) is True
+        qt_app.processEvents()
+
+        # 2) 添加类别前预选颜色 -> 添加后生效并自动复位待选色为自动
+        tab._pending_new_class_color = (255, 40, 120)
+        tab._refresh_new_class_color_button()
+        tab.new_class_edit.setText("boss")
+        tab._on_add_class_from_input()
+        qt_app.processEvents()
+        assert "boss" in tab._classes
+        assert label_color_rgb("boss") == (255, 40, 120)
+        assert has_custom_label_color("boss") is True
+        assert tab._pending_new_class_color is None  # 自动复位，不污染下个类别
+
+        # 3) 修改已有类别颜色 & 打开 SettingsDialog 不覆盖自定义类别色
+        assert tab.set_class_color("boss", "#12ab34") is True
+        assert label_color_rgb("boss") == (0x12, 0xAB, 0x34)
+        dlg = SettingsDialog(win.settings_store, workspace_root=tmp_path, initial_page=PAGE_GENERAL, parent=win)
+        try:
+            dlg.apply_changes()
+        finally:
+            dlg.close()
+        qt_app.processEvents()
+        assert win.settings_store.preferences.workbench_class_colors.get("boss") == "#12ab34"
+
+        # 4) 重命名类别自动迁移自定义颜色；恢复默认自动色回退哈希色
+        assert tab._rename_class("boss", "raid_boss", apply_to_directory=False) is True
+        assert label_color_rgb("raid_boss") == (0x12, 0xAB, 0x34)
+        assert has_custom_label_color("boss") is False
+
+        tab.set_class_color("hero", (250, 200, 10))
+        assert tab.set_class_color("raid_boss", None) is True
+        assert has_custom_label_color("raid_boss") is False
+        assert label_color_rgb("raid_boss") == default_label_color_rgb("raid_boss")
+
+        # 5) 持久化往返：保存并重启新窗口后仍记住 hero 的自定义颜色
+        win.settings_store.save(s1, force=True)
+        s1.sync()
+    finally:
+        assert win.labeling_tab.prepare_for_close() is True
+        win.close()
+
+    set_custom_label_colors({})
+    assert label_color_rgb("hero") == default_label_color_rgb("hero")
+
+    s2 = QSettings(str(settings_file), QSettings.Format.IniFormat)
+    win2 = MainWindow(workspace_root=tmp_path, lazy_init=True, settings=s2)
+    try:
+        assert win2.settings_store.preferences.workbench_class_colors == {"hero": "#fac80a"}
+        assert label_color_rgb("hero") == (250, 200, 10)
+    finally:
+        win2.close()
+        set_custom_label_colors({})

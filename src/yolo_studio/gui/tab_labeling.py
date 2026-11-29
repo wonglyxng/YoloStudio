@@ -37,11 +37,13 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -62,17 +64,23 @@ from PyQt6.QtWidgets import (
 )
 
 from yolo_studio.core.annotation_io import (
+    CLASS_COLOR_PRESETS_RGB,
     ImageAnnotationDoc,
     ImageStatusSummary,
     RectAnnotation,
+    default_label_color_rgb,
+    format_rgb_hex,
+    has_custom_label_color,
     inspect_image_status,
     label_color_rgb,
     load_classes_txt,
     load_image_annotation,
+    parse_hex_rgb,
     resolve_annotation_json_path,
     save_classes_txt,
     save_image_annotation,
     scan_labeling_directory,
+    set_custom_label_colors,
 )
 from yolo_studio.core.label_batch_ops import (
     make_label_backup_dir,
@@ -876,6 +884,9 @@ class LabelingStudioTab(QWidget):
 
         self._classes: list[str] = []
         self._active_label: str = ""
+        # 添加新类别前暂存的自定义颜色（None 表示按类别名自动分配，添加后自动复位）
+        self._pending_new_class_color: tuple[int, int, int] | None = None
+        set_custom_label_colors(self.settings_store.preferences.workbench_class_colors)
         # 视图态按类别隐藏（跨图保持，切换目录或点「全显」清空）与当前图单框隐藏/锁定索引（切图重置）
         self._hidden_classes: set[str] = set()
         self._hidden_box_indices: set[int] = set()
@@ -943,6 +954,7 @@ class LabelingStudioTab(QWidget):
         self.settings_store.general_changed.connect(self._on_general_settings_changed)
         self._refresh_ai_tooltips()
         self._refresh_box_opacity_button()
+        self._refresh_new_class_color_button()
         self._refresh_action_states()
 
     # ------------------------------------------------------------------
@@ -1366,10 +1378,15 @@ class LabelingStudioTab(QWidget):
         add_cls_row.setSpacing(4)
         self.new_class_edit = QLineEdit()
         self.new_class_edit.setPlaceholderText("输入新类别名称后回车...")
+        self.new_class_color_btn = QPushButton()
+        self.new_class_color_btn.setFixedSize(24, 24)
+        self.new_class_color_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.new_class_color_btn.setToolTip("选择新类别颜色（默认自动分配，点击可自选或打开取色器）")
         self.add_class_btn = QPushButton("+ 添加")
         self.add_class_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.add_class_btn.setStyleSheet("padding: 3px 8px; font-size: 12px;")
         add_cls_row.addWidget(self.new_class_edit, 1)
+        add_cls_row.addWidget(self.new_class_color_btn)
         add_cls_row.addWidget(self.add_class_btn)
         cls_lay.addLayout(add_cls_row)
 
@@ -1744,6 +1761,8 @@ class LabelingStudioTab(QWidget):
 
         self.add_class_btn.clicked.connect(self._on_add_class_from_input)
         self.new_class_edit.returnPressed.connect(self._on_add_class_from_input)
+        self.new_class_edit.textChanged.connect(lambda _t: self._refresh_new_class_color_button())
+        self.new_class_color_btn.clicked.connect(self._on_pick_new_class_color)
         self.save_classes_btn.clicked.connect(self._on_save_classes_txt)
         self.show_all_classes_btn.clicked.connect(self._show_all_classes)
         self.prompt_label_after_draw_chk.toggled.connect(self._on_prompt_label_after_draw_toggled)
@@ -2113,6 +2132,16 @@ class LabelingStudioTab(QWidget):
             self.prompt_label_after_draw_chk.setChecked(bool(prefs.workbench_prompt_label_after_draw))
         finally:
             self.prompt_label_after_draw_chk.blockSignals(False)
+        set_custom_label_colors(prefs.workbench_class_colors)
+        self._refresh_new_class_color_button()
+        self._refresh_class_counts()
+        self._refresh_shape_list(
+            selected_idx=self.canvas.selected_index(),
+            selected_indices=self.canvas.selected_indices(),
+        )
+        self.canvas.viewport().update()
+        if self._health_dialog is not None and self._health_dialog.isVisible():
+            self._health_dialog.update_report(self._build_dataset_health_report())
 
     def _on_general_settings_changed(self) -> None:
         self.apply_general_preferences(self.settings_store.preferences)
@@ -3172,10 +3201,177 @@ class LabelingStudioTab(QWidget):
         name = self.new_class_edit.text().strip()
         if not name:
             return
+        pending_rgb = self._pending_new_class_color
+        self._pending_new_class_color = None
         self.new_class_edit.clear()
+        if pending_rgb is not None:
+            self.set_class_color(name, pending_rgb)
         self._merge_classes([name], replace_order=False)
         self._set_active_class(name)
+        self._refresh_new_class_color_button()
         self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _refresh_new_class_color_button(self) -> None:
+        """更新「新类别选色」按钮预览色块：已自选时带蓝色高光边框，否则预览输入框文字的自动配色。"""
+        draft_name = self.new_class_edit.text().strip()
+        if self._pending_new_class_color is not None:
+            rgb = self._pending_new_class_color
+            self.new_class_color_btn.setStyleSheet(
+                "QPushButton { padding: 2px; border: 1.5px solid #0969da; border-radius: 4px; background: #ddf4ff; }"
+            )
+            self.new_class_color_btn.setToolTip(
+                f"已为新类别预设颜色 {format_rgb_hex(rgb)}（添加后自动复位；点击可重选或恢复自动）"
+            )
+        else:
+            rgb = label_color_rgb(draft_name) if draft_name else (140, 149, 159)
+            self.new_class_color_btn.setStyleSheet(
+                "QPushButton { padding: 2px; border: 1px solid #d0d7de; border-radius: 4px; background: #ffffff; }"
+                "QPushButton:hover { border-color: #0969da; }"
+            )
+            self.new_class_color_btn.setToolTip(
+                "新类别颜色：当前为自动分配（点击可从色板或取色器预先指定颜色）"
+            )
+        self.new_class_color_btn.setIcon(_make_color_icon(rgb, size=14))
+
+    def set_class_color(
+        self, cls_name: str, rgb_or_hex: tuple[int, int, int] | str | None
+    ) -> bool:
+        """设置或清除指定类别的自定义颜色（传 `None` 恢复默认自动色），即时同步全局设置与画布。"""
+        clean = (cls_name or "").strip()
+        if not clean:
+            return False
+        colors = dict(self.settings_store.preferences.workbench_class_colors)
+        if rgb_or_hex is None:
+            if clean not in colors:
+                return False
+            colors.pop(clean, None)
+            msg = f"已将类别「{clean}」恢复为默认自动配色"
+        else:
+            parsed = parse_hex_rgb(rgb_or_hex)
+            if parsed is None:
+                return False
+            hex_str = format_rgb_hex(parsed)
+            if colors.get(clean) == hex_str:
+                return True
+            colors[clean] = hex_str
+            msg = f"已将类别「{clean}」颜色设为 {hex_str}"
+
+        set_custom_label_colors(colors)
+        self.settings_store.update(workbench_class_colors=colors, mark_dirty=True)
+        self._refresh_new_class_color_button()
+        self._refresh_class_counts()
+        self._refresh_shape_list(
+            selected_idx=self.canvas.selected_index(),
+            selected_indices=self.canvas.selected_indices(),
+        )
+        self.canvas.viewport().update()
+        if self._health_dialog is not None and self._health_dialog.isVisible():
+            self._health_dialog.update_report(self._build_dataset_health_report())
+        self.save_state_label.setText(msg)
+        return True
+
+    def _build_class_color_menu(
+        self,
+        *,
+        title: str,
+        current_rgb: tuple[int, int, int],
+        has_custom: bool,
+        on_select: Callable[[tuple[int, int, int] | None], None],
+    ) -> QMenu:
+        """构建紧凑的 18 色快捷色板弹出菜单（附「更多颜色...」系统取色器与「自动色」复位）。"""
+        menu = QMenu(self)
+        panel = QWidget(menu)
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+
+        hdr = QLabel(title)
+        hdr.setStyleSheet("font-weight: 600; color: #24292f; font-size: 12px;")
+        lay.addWidget(hdr)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(5)
+        for idx, rgb in enumerate(CLASS_COLOR_PRESETS_RGB):
+            hex_c = format_rgb_hex(rgb)
+            sw_btn = QPushButton()
+            sw_btn.setFixedSize(22, 22)
+            sw_btn.setToolTip(hex_c)
+            is_cur = rgb == current_rgb
+            border = "2px solid #24292f" if is_cur else "1px solid rgba(27,31,36,0.22)"
+            sw_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {hex_c}; border: {border}; border-radius: 4px; }}"
+                "QPushButton:hover { border: 2px solid #0969da; }"
+            )
+
+            def _pick(_checked: bool = False, _rgb: tuple[int, int, int] = rgb) -> None:
+                menu.close()
+                on_select(_rgb)
+
+            sw_btn.clicked.connect(_pick)
+            grid.addWidget(sw_btn, idx // 6, idx % 6)
+        lay.addLayout(grid)
+
+        ops = QHBoxLayout()
+        ops.setSpacing(6)
+        custom_btn = QPushButton("更多颜色...")
+        custom_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+
+        def _pick_custom() -> None:
+            menu.close()
+            picked = QColorDialog.getColor(QColor(*current_rgb), self, title)
+            if picked.isValid():
+                on_select((picked.red(), picked.green(), picked.blue()))
+
+        custom_btn.clicked.connect(_pick_custom)
+        ops.addWidget(custom_btn, 1)
+
+        auto_btn = QPushButton("自动色")
+        auto_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        auto_btn.setEnabled(has_custom)
+
+        def _pick_auto() -> None:
+            menu.close()
+            on_select(None)
+
+        auto_btn.clicked.connect(_pick_auto)
+        ops.addWidget(auto_btn)
+        lay.addLayout(ops)
+
+        act = QWidgetAction(menu)
+        act.setDefaultWidget(panel)
+        menu.addAction(act)
+        return menu
+
+    def _on_pick_new_class_color(self) -> None:
+        draft_name = self.new_class_edit.text().strip()
+        cur_rgb = (
+            self._pending_new_class_color
+            if self._pending_new_class_color is not None
+            else (label_color_rgb(draft_name) if draft_name else CLASS_COLOR_PRESETS_RGB[0])
+        )
+
+        def _apply(chosen: tuple[int, int, int] | None) -> None:
+            self._pending_new_class_color = chosen
+            self._refresh_new_class_color_button()
+
+        menu = self._build_class_color_menu(
+            title="为新类别选择颜色",
+            current_rgb=cur_rgb,
+            has_custom=self._pending_new_class_color is not None,
+            on_select=_apply,
+        )
+        menu.exec(self.new_class_color_btn.mapToGlobal(QPoint(0, self.new_class_color_btn.height())))
+
+    def _prompt_change_class_color(self, cls_name: str, global_pos: QPoint | None = None) -> None:
+        menu = self._build_class_color_menu(
+            title=f"修改类别「{cls_name}」颜色",
+            current_rgb=label_color_rgb(cls_name),
+            has_custom=has_custom_label_color(cls_name),
+            on_select=lambda rgb: self.set_class_color(cls_name, rgb),
+        )
+        anchor = global_pos if global_pos is not None else self.unique_label_list.mapToGlobal(QPoint(12, 12))
+        menu.exec(anchor)
 
     def _set_active_class(self, cls_name: str) -> None:
         if cls_name not in self._classes:
@@ -3247,10 +3443,14 @@ class LabelingStudioTab(QWidget):
         show_all_act = menu.addAction("显示全部类别")
         show_all_act.setEnabled(bool(self._hidden_classes))
         menu.addSeparator()
+        color_act = menu.addAction("修改类别颜色...")
+        reset_color_act = menu.addAction("恢复默认自动色")
+        reset_color_act.setEnabled(has_custom_label_color(cls_name))
         rename_act = menu.addAction("重命名 / 合并类别...")
         menu.addSeparator()
         remove_act = menu.addAction("从清单移除")
-        chosen = menu.exec(self.unique_label_list.mapToGlobal(pos))
+        global_pos = self.unique_label_list.mapToGlobal(pos)
+        chosen = menu.exec(global_pos)
         if chosen is use_act:
             self._set_active_class(cls_name)
         elif chosen is toggle_hide_act:
@@ -3259,6 +3459,10 @@ class LabelingStudioTab(QWidget):
             self._solo_class(cls_name)
         elif chosen is show_all_act:
             self._show_all_classes()
+        elif chosen is color_act:
+            self._prompt_change_class_color(cls_name, global_pos=global_pos)
+        elif chosen is reset_color_act:
+            self.set_class_color(cls_name, None)
         elif chosen is rename_act:
             self._prompt_rename_class(cls_name)
         elif chosen is remove_act:
@@ -3339,6 +3543,14 @@ class LabelingStudioTab(QWidget):
             if old_name in self._hidden_classes:
                 self._hidden_classes.discard(old_name)
                 self._hidden_classes.add(clean)
+        # 同步迁移或清理自定义类别颜色
+        cur_colors = dict(self.settings_store.preferences.workbench_class_colors)
+        if old_name in cur_colors:
+            old_hex = cur_colors.pop(old_name)
+            if not is_merge and clean not in cur_colors:
+                cur_colors[clean] = old_hex
+            set_custom_label_colors(cur_colors)
+            self.settings_store.update(workbench_class_colors=cur_colors, mark_dirty=True)
         self.canvas.set_hidden_classes(self._hidden_classes)
         if self._active_label == old_name:
             self._active_label = clean

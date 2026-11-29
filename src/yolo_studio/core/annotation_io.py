@@ -47,14 +47,109 @@ _CLASS_PALETTE_RGB: tuple[tuple[int, int, int], ...] = (
 )
 
 
-def label_color_rgb(label: str) -> tuple[int, int, int]:
-    """根据类别名称返回稳定且高对比度的 `(R, G, B)` 配色（同一名称跨会话保持一致）。"""
+# 快捷选色板：在前 12 个默认高对比色的基础上补充 6 个常用醒目色，供添加/修改类别颜色时一键点选
+CLASS_COLOR_PRESETS_RGB: tuple[tuple[int, int, int], ...] = _CLASS_PALETTE_RGB + (
+    (244, 63, 94),    # 珊瑚红
+    (234, 179, 8),    # 亮黄
+    (6, 182, 212),    # 天青
+    (168, 85, 247),   # 紫罗兰
+    (236, 72, 153),   # 粉红
+    (20, 184, 166),   # 翡翠青
+)
+
+# 进程级类别自定义颜色覆盖表（键为去除首尾空白后的类别名，值为 `(R, G, B)`），
+# 由全局 `AppSettingsStore` 与工作台在主线程同步写入；不影响 `.json` / `classes.txt` 协议格式。
+_CUSTOM_LABEL_COLORS: dict[str, tuple[int, int, int]] = {}
+
+
+def parse_hex_rgb(raw: object) -> tuple[int, int, int] | None:
+    """将 `#RRGGBB` / `RRGGBB` 字符串或 3 元 RGB 序列解析为合法 `(R, G, B)`；非法返回 `None`。"""
+    if isinstance(raw, (tuple, list)) and len(raw) == 3:
+        try:
+            r, g, b = int(raw[0]), int(raw[1]), int(raw[2])
+        except (TypeError, ValueError):
+            return None
+        if 0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255:
+            return (r, g, b)
+        return None
+    text = str(raw or "").strip()
+    if text.startswith("#"):
+        text = text[1:]
+    if len(text) != 6:
+        return None
+    try:
+        return (int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16))
+    except ValueError:
+        return None
+
+
+def format_rgb_hex(rgb: tuple[int, int, int]) -> str:
+    """将 `(R, G, B)` 格式化为标准小写 `#rrggbb` 字符串。"""
+    r = max(0, min(255, int(rgb[0])))
+    g = max(0, min(255, int(rgb[1])))
+    b = max(0, min(255, int(rgb[2])))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def normalize_custom_label_colors(raw: object) -> dict[str, str]:
+    """清洗类别自定义颜色映射，只保留非空类别名与合法 `#rrggbb` 颜色值。"""
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for raw_label, raw_color in raw.items():
+        name = str(raw_label or "").strip()
+        if not name:
+            continue
+        rgb = parse_hex_rgb(raw_color)
+        if rgb is not None:
+            cleaned[name] = format_rgb_hex(rgb)
+    return cleaned
+
+
+def set_custom_label_colors(mapping: dict[str, Any] | None) -> None:
+    """用规范化后的映射整体更新进程级自定义类别颜色表。"""
+    _CUSTOM_LABEL_COLORS.clear()
+    if not isinstance(mapping, dict):
+        return
+    for raw_label, raw_color in mapping.items():
+        name = str(raw_label or "").strip()
+        if not name:
+            continue
+        rgb = parse_hex_rgb(raw_color)
+        if rgb is not None:
+            _CUSTOM_LABEL_COLORS[name] = rgb
+
+
+def get_custom_label_colors() -> dict[str, str]:
+    """返回当前自定义类别颜色表的 `{类别名: '#rrggbb'}` 副本。"""
+    return {name: format_rgb_hex(rgb) for name, rgb in _CUSTOM_LABEL_COLORS.items()}
+
+
+def has_custom_label_color(label: str) -> bool:
+    """判断指定类别是否设置了用户自定义颜色。"""
+    key = (label or "").strip()
+    return bool(key) and key in _CUSTOM_LABEL_COLORS
+
+
+def default_label_color_rgb(label: str) -> tuple[int, int, int]:
+    """根据类别名称按内置调色板返回稳定的默认 `(R, G, B)` 配色（忽略自定义覆盖）。"""
     key = (label or "").strip()
     if not key:
         return (100, 116, 139)
     digest = hashlib.md5(key.encode("utf-8")).digest()
     idx = int.from_bytes(digest[:2], "big") % len(_CLASS_PALETTE_RGB)
     return _CLASS_PALETTE_RGB[idx]
+
+
+def label_color_rgb(label: str) -> tuple[int, int, int]:
+    """返回类别对应的 `(R, G, B)` 配色：优先采用用户自定义颜色，未指定时使用稳定自动色。"""
+    key = (label or "").strip()
+    if not key:
+        return (100, 116, 139)
+    custom = _CUSTOM_LABEL_COLORS.get(key)
+    if custom is not None:
+        return custom
+    return default_label_color_rgb(key)
 
 
 def get_image_dimensions(image_path: Path) -> tuple[int, int]:

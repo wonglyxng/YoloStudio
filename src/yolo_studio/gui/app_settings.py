@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import ipaddress
 import json
 import os
@@ -25,6 +25,10 @@ from urllib.parse import urlparse
 
 from PyQt6.QtCore import QObject, QSettings, pyqtSignal as Signal
 
+from yolo_studio.core.annotation_io import (
+    normalize_custom_label_colors,
+    set_custom_label_colors,
+)
 from yolo_studio.core.mllm_reviewer import (
     GEMINI_MODELS,
     OPENAI_MODELS,
@@ -115,12 +119,14 @@ class AppPreferences:
     workbench_box_stroke_opacity: int = DEFAULT_BOX_STROKE_OPACITY
     # 画完矩形框或 SAM 落框后是否自动弹出可搜索类别选择器（默认关闭，不打断连续画同类框）
     workbench_prompt_label_after_draw: bool = False
+    # 类别自定义显示颜色映射（{类别名: "#rrggbb"}），不改动 .json 或 classes.txt 协议
+    workbench_class_colors: dict[str, str] = field(default_factory=dict)
     remember_last_dir: bool = True
     default_prefer_gpu: bool = True
 
     def clone(self) -> AppPreferences:
         """返回一份独立的配置副本，避免调用方原地修改污染存储内部快照。"""
-        return replace(self)
+        return replace(self, workbench_class_colors=dict(self.workbench_class_colors))
 
 
 def normalize_llm_preferences(prefs: AppPreferences) -> AppPreferences:
@@ -301,6 +307,7 @@ class AppSettingsStore(QObject):
             updated.workbench_box_stroke_opacity,
         )
         updated.workbench_prompt_label_after_draw = bool(updated.workbench_prompt_label_after_draw)
+        updated.workbench_class_colors = normalize_custom_label_colors(updated.workbench_class_colors)
 
         llm_diff = (
             old.provider != updated.provider
@@ -325,6 +332,7 @@ class AppSettingsStore(QObject):
             or old.workbench_box_fill_opacity != updated.workbench_box_fill_opacity
             or old.workbench_box_stroke_opacity != updated.workbench_box_stroke_opacity
             or old.workbench_prompt_label_after_draw != updated.workbench_prompt_label_after_draw
+            or old.workbench_class_colors != updated.workbench_class_colors
             or old.remember_last_dir != updated.remember_last_dir
             or old.default_prefer_gpu != updated.default_prefer_gpu
         )
@@ -332,6 +340,7 @@ class AppSettingsStore(QObject):
             return False
 
         self._prefs = updated
+        set_custom_label_colors(updated.workbench_class_colors)
         # 明文 API Key 不落盘，仅当持久化字段变化时置位脏标记
         persisted_diff = (
             old.provider != updated.provider
@@ -389,6 +398,7 @@ class AppSettingsStore(QObject):
             "workbench_box_fill_opacity": int(p.workbench_box_fill_opacity),
             "workbench_box_stroke_opacity": int(p.workbench_box_stroke_opacity),
             "workbench_prompt_label_after_draw": bool(p.workbench_prompt_label_after_draw),
+            "workbench_class_colors": dict(p.workbench_class_colors),
             "remember_last_dir": bool(p.remember_last_dir),
             "default_prefer_gpu": bool(p.default_prefer_gpu),
         }
@@ -471,6 +481,8 @@ class AppSettingsStore(QObject):
                 prefs.workbench_box_stroke_opacity = s_op
             if "workbench_prompt_label_after_draw" in state:
                 prefs.workbench_prompt_label_after_draw = bool(state["workbench_prompt_label_after_draw"])
+            if "workbench_class_colors" in state:
+                prefs.workbench_class_colors = normalize_custom_label_colors(state["workbench_class_colors"])
             if "remember_last_dir" in state:
                 prefs.remember_last_dir = bool(state["remember_last_dir"])
             if "default_prefer_gpu" in state:
