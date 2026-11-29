@@ -648,21 +648,6 @@ class AnnotationCanvasView(QGraphicsView):
             return -1
         return self._hit_test_box(self._cursor_scene_pos)
 
-    def hovered_hidden_box_indices(self) -> list[int]:
-        """返回画布内鼠标当前坐标覆盖到的所有不可见目标框索引（按面积由小到大排序）。"""
-        if self._cursor_scene_pos is None:
-            return []
-        pad = 4.0 * self._inv_scale()
-        px, py = self._cursor_scene_pos.x(), self._cursor_scene_pos.y()
-        hits: list[tuple[float, int]] = []
-        for idx, b in enumerate(self._boxes):
-            if self.is_box_visible(idx):
-                continue
-            if (b.x1 - pad) <= px <= (b.x2 + pad) and (b.y1 - pad) <= py <= (b.y2 + pad):
-                hits.append((b.area, idx))
-        hits.sort(key=lambda item: (item[0], item[1]))
-        return [idx for _area, idx in hits]
-
     def locked_box_indices(self) -> set[int]:
         """返回当前图已锁定（禁止拖拽与改尺寸）的框索引集合副本。"""
         return set(self._locked_box_indices)
