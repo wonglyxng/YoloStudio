@@ -1409,27 +1409,16 @@ class AnnotationCanvasView(QGraphicsView):
     def _visible_handles_for_box(
         self, x1: float, y1: float, x2: float, y2: float
     ) -> dict[str, QPointF]:
-        """根据当前屏幕渲染尺寸动态返回可用手柄，避免极小框的边中点挤占内部拖动热区。"""
-        mx = (x1 + x2) / 2.0
-        my = (y1 + y2) / 2.0
-        scale = max(self._logical_scale(), 1e-4)
-        sw = (x2 - x1) * scale
-        sh = (y2 - y1) * scale
-        handles: dict[str, QPointF] = {
+        """返回选中目标框可见绘制的四个角点控制柄（参考 X-AnyLabeling，仅保留四角圆点，去掉四边中点方块）。"""
+        return {
             "nw": QPointF(x1, y1),
             "ne": QPointF(x2, y1),
             "se": QPointF(x2, y2),
             "sw": QPointF(x1, y2),
         }
-        if sw >= 32.0:
-            handles["n"] = QPointF(mx, y1)
-            handles["s"] = QPointF(mx, y2)
-        if sh >= 32.0:
-            handles["e"] = QPointF(x2, my)
-            handles["w"] = QPointF(x1, my)
-        return handles
 
     def _hit_test_handle(self, scene_pos: QPointF) -> str | None:
+        """检测编辑态单选框的手柄命中：优先命中四角圆点，其次支持直接拖拽四条边微调单边尺寸。"""
         if (
             self._mode != self.MODE_EDIT
             or len(self._selected_indices) > 1
@@ -1440,10 +1429,15 @@ class AnnotationCanvasView(QGraphicsView):
             return None
         b = self._boxes[self._selected_idx]
         scale = max(self._logical_scale(), 1e-4)
-        min_dim_px = min(b.width * scale, b.height * scale)
-        tol = (6.0 if min_dim_px < 22.0 else 8.5) * self._inv_scale()
+        inv = self._inv_scale()
+        sw = b.width * scale
+        sh = b.height * scale
+        min_dim_px = min(sw, sh)
+
+        # 1) 四角圆点优先命中，保证斜角缩放与小框调角始终灵敏
+        corner_tol = (5.5 if min_dim_px < 22.0 else 7.5) * inv
         best_name: str | None = None
-        best_dist_sq = tol * tol
+        best_dist_sq = corner_tol * corner_tol
         for name, hpt in self._visible_handles_for_box(b.x1, b.y1, b.x2, b.y2).items():
             dx = scene_pos.x() - hpt.x()
             dy = scene_pos.y() - hpt.y()
@@ -1451,7 +1445,33 @@ class AnnotationCanvasView(QGraphicsView):
             if d2 <= best_dist_sq:
                 best_dist_sq = d2
                 best_name = name
-        return best_name
+        if best_name is not None:
+            return best_name
+
+        # 2) 无边中点方块的情况下，仍支持直接悬停/拖拽四条边微调单边（极小框保留内部整框拖动热区）
+        edge_tol = 3.5 * inv
+        px, py = scene_pos.x(), scene_pos.y()
+        best_edge: str | None = None
+        best_edge_dist = edge_tol
+        if sh >= 24.0 and sw >= 20.0 and b.x1 <= px <= b.x2:
+            dn = abs(py - b.y1)
+            if dn <= best_edge_dist:
+                best_edge_dist = dn
+                best_edge = "n"
+            ds = abs(py - b.y2)
+            if ds <= best_edge_dist:
+                best_edge_dist = ds
+                best_edge = "s"
+        if sw >= 24.0 and sh >= 20.0 and b.y1 <= py <= b.y2:
+            dw = abs(px - b.x1)
+            if dw <= best_edge_dist:
+                best_edge_dist = dw
+                best_edge = "w"
+            de = abs(px - b.x2)
+            if de <= best_edge_dist:
+                best_edge_dist = de
+                best_edge = "e"
+        return best_edge
 
     def _hit_test_box(self, scene_pos: QPointF) -> int:
         """命中检测：优先选中包含该点的面积最小框，避免大目标框遮死内部小目标框。"""
@@ -2402,7 +2422,18 @@ class AnnotationCanvasView(QGraphicsView):
             )
 
         # 第 1 层：绘制所有可见目标框填充与边框
+        active_handle = self._dragging_handle or self._hover_handle
         for _idx, box, x1, y1, x2, y2, is_sel, is_hover, is_locked, _is_drag in visible_items:
+            row_active_handle = (
+                active_handle
+                if (
+                    is_sel
+                    and len(self._selected_indices) <= 1
+                    and self._mode == self.MODE_EDIT
+                    and not is_locked
+                )
+                else None
+            )
             self._paint_box_frame(
                 painter,
                 box,
@@ -2414,6 +2445,7 @@ class AnnotationCanvasView(QGraphicsView):
                 is_sel=is_sel,
                 is_hover=is_hover,
                 is_locked=is_locked,
+                active_handle=row_active_handle,
             )
 
         # 第 2 层：绘制目标框类别标签（普通框 → 悬停框 → 选中框，重叠时当前目标文字始终最前）
@@ -2921,6 +2953,7 @@ class AnnotationCanvasView(QGraphicsView):
         is_sel: bool,
         is_hover: bool,
         is_locked: bool = False,
+        active_handle: str | None = None,
     ) -> None:
         """绘制单个矩形目标框的半透明填充与外边框（不含类别标签与控制手柄）。"""
         r, g, b = label_color_rgb(box.label)
@@ -2931,25 +2964,71 @@ class AnnotationCanvasView(QGraphicsView):
         else:
             eff_pct = min(85, self._box_fill_opacity + (12 if is_sel else (6 if is_hover else 0)))
             fill_alpha = int(round(eff_pct * 2.55))
-        painter.setBrush(
-            Qt.BrushStyle.NoBrush if fill_alpha <= 0 else QBrush(QColor(r, g, b, fill_alpha))
-        )
 
+        if fill_alpha > 0:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor(r, g, b, fill_alpha)))
+            painter.drawRect(rect_f)
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         stroke_ratio = self._box_stroke_opacity / 100.0
         pen_style = Qt.PenStyle.DashDotLine if is_locked else Qt.PenStyle.SolidLine
         if is_sel:
-            # 双层描边（白底 + 彩色主线），保证在任意明暗背景上都清晰锐利
-            halo_alpha = int(round(225 * max(0.35, stroke_ratio)))
+            # 选中态采用「外侧单边白边 + 彩色主线」：白边仅贴主线外沿，绝不向框内侵占目标轮廓
+            main_w = 2.0 * inv
+            outer_w = 1.2 * inv
+            outer_offset = (main_w + outer_w) * 0.5 - 0.1 * inv
+            outer_rect = rect_f.adjusted(-outer_offset, -outer_offset, outer_offset, outer_offset)
+            halo_alpha = int(round(220 * max(0.35, stroke_ratio)))
             main_alpha = int(round(255 * max(0.5, stroke_ratio)))
-            painter.setPen(QPen(QColor(255, 255, 255, halo_alpha), 4.0 * inv, Qt.PenStyle.SolidLine))
+            outer_pen = QPen(
+                QColor(255, 255, 255, halo_alpha),
+                outer_w,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.FlatCap,
+                Qt.PenJoinStyle.MiterJoin,
+            )
+            painter.setPen(outer_pen)
+            painter.drawRect(outer_rect)
+            main_pen = QPen(
+                QColor(r, g, b, main_alpha),
+                main_w,
+                pen_style,
+                Qt.PenCapStyle.FlatCap,
+                Qt.PenJoinStyle.MiterJoin,
+            )
+            painter.setPen(main_pen)
             painter.drawRect(rect_f)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(r, g, b, main_alpha), 2.2 * inv, pen_style))
-            painter.drawRect(rect_f)
+
+            # 鼠标悬停或拖动某条单边时轻度加粗该边，提供无边中点方块时的精准拖边反馈
+            if active_handle in ("n", "s", "e", "w"):
+                edge_pen = QPen(
+                    QColor(r, g, b, 255),
+                    2.8 * inv,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.FlatCap,
+                )
+                painter.setPen(edge_pen)
+                if active_handle == "n":
+                    painter.drawLine(QPointF(x1, y1), QPointF(x2, y1))
+                elif active_handle == "s":
+                    painter.drawLine(QPointF(x1, y2), QPointF(x2, y2))
+                elif active_handle == "w":
+                    painter.drawLine(QPointF(x1, y1), QPointF(x1, y2))
+                elif active_handle == "e":
+                    painter.drawLine(QPointF(x2, y1), QPointF(x2, y2))
         else:
             line_w = 2.4 * inv if is_hover else 1.8 * inv
             line_alpha = int(round(255 * stroke_ratio))
-            painter.setPen(QPen(QColor(r, g, b, line_alpha), line_w, pen_style))
+            painter.setPen(
+                QPen(
+                    QColor(r, g, b, line_alpha),
+                    line_w,
+                    pen_style,
+                    Qt.PenCapStyle.FlatCap,
+                    Qt.PenJoinStyle.MiterJoin,
+                )
+            )
             painter.drawRect(rect_f)
 
     def _paint_box_label(
@@ -3002,16 +3081,27 @@ class AnnotationCanvasView(QGraphicsView):
         is_sel: bool,
         is_locked: bool = False,
     ) -> None:
-        """在编辑模式下为单选且未锁定框绘制控制手柄（位于最顶层，防止被框内标签遮挡）。"""
+        """在编辑模式下为单选且未锁定框绘制四角圆点控制柄（参考 X-AnyLabeling，清爽不遮挡标签与目标边缘）。"""
         if is_sel and len(self._selected_indices) <= 1 and self._mode == self.MODE_EDIT and not is_locked:
             r, g, b = label_color_rgb(box.label)
             scale = max(self._logical_scale(), 1e-4)
             min_dim_px = min((x2 - x1) * scale, (y2 - y1) * scale)
-            hs = (3.4 if min_dim_px < 22.0 else 4.6) * inv
-            painter.setBrush(QBrush(QColor(255, 255, 255)))
-            painter.setPen(QPen(QColor(r, g, b), 1.6 * inv))
-            for hpt in self._visible_handles_for_box(x1, y1, x2, y2).values():
-                painter.drawRect(QRectF(hpt.x() - hs, hpt.y() - hs, hs * 2.0, hs * 2.0))
+            base_r = (2.6 if min_dim_px < 22.0 else 3.2) * inv
+            active_handle = self._dragging_handle or self._hover_handle
+
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            for name, hpt in self._visible_handles_for_box(x1, y1, x2, y2).items():
+                if name == active_handle:
+                    rad = base_r + 1.2 * inv
+                    painter.setBrush(QBrush(QColor(r, g, b)))
+                    painter.setPen(QPen(QColor(255, 255, 255), 1.6 * inv))
+                    painter.drawEllipse(hpt, rad, rad)
+                else:
+                    painter.setBrush(QBrush(QColor(255, 255, 255)))
+                    painter.setPen(QPen(QColor(r, g, b), 1.5 * inv))
+                    painter.drawEllipse(hpt, base_r, base_r)
+            painter.restore()
 
     def _paint_tag_pill(
         self,

@@ -407,7 +407,7 @@ def test_native_workbench_full_edit_review_undo_sam_and_unsaved_guard(
 def test_annotation_canvas_mouse_draw_move_resize_overlap_and_zoom(
     qt_app: QApplication,
 ) -> None:
-    """验证原生画布真实鼠标拖拽画框、8 手柄调框、整框平移、重叠框小面积优先点选与缩放。"""
+    """验证原生画布真实鼠标拖拽画框、四角圆点与直接拖边调框、整框平移、重叠框小面积优先点选与缩放。"""
     from PyQt6.QtCore import QPointF
     from PyQt6.QtGui import QColor, QPixmap
 
@@ -1377,7 +1377,7 @@ def test_annotation_canvas_anchor_zoom_bounds_sharpness_and_pan_channels(
         qt_app.processEvents()
         assert len(menu_requests) == 1 and menu_requests[0][1] == 0
 
-        # 6) 编辑模式轻点框产生 2px 手抖不触发坐标修改；极小框隐藏四边中点手柄；画框模式屏蔽手柄命中
+        # 6) 编辑模式轻点框产生 2px 手抖不触发坐标修改；可见手柄始终仅保留四角圆点；画框模式屏蔽手柄命中
         QTest.mousePress(canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, box0_vp)
         QTest.mouseMove(canvas.viewport(), QPoint(box0_vp.x() + 2, box0_vp.y() + 1))
         QTest.mouseRelease(canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(box0_vp.x() + 2, box0_vp.y() + 1))
@@ -4990,3 +4990,99 @@ def test_shape_list_selected_item_text_high_contrast(
         win.labeling_tab._dirty = False
         assert win.labeling_tab.prepare_for_close() is True
         win.close()
+
+
+def test_selected_box_outer_only_rim_four_corner_handles_and_direct_edge_resize(
+    qt_app: QApplication,
+) -> None:
+    """验证选中框采用外侧单边白边、仅绘制四角圆点（无边中点方块）且保留直接拖边缩放能力。"""
+    from PyQt6.QtCore import QPointF
+    from PyQt6.QtGui import QColor, QPixmap
+
+    from yolo_studio.core.annotation_io import RectAnnotation
+    from yolo_studio.gui.annotation_canvas import AnnotationCanvasView
+
+    canvas = AnnotationCanvasView()
+    canvas.resize(480, 360)
+    canvas.show()
+    qt_app.processEvents()
+    try:
+        pix = QPixmap(320, 240)
+        pix.fill(QColor("#1e293b"))
+        canvas.set_image(pix, 320, 240)
+        canvas.set_zoom(1.0)
+        canvas.set_show_labels(False)
+        canvas.set_box_opacity(fill=0, stroke=100)  # 纯描边 0% 填充便于精确检测框内外像素
+        canvas.set_mode(AnnotationCanvasView.MODE_EDIT)
+
+        big_box = RectAnnotation("monster", 80.0, 60.0, 220.0, 180.0)
+        tiny_box = RectAnnotation("loot", 250.0, 180.0, 266.0, 196.0)
+        canvas.set_boxes([big_box, tiny_box], selected_index=0)
+        qt_app.processEvents()
+
+        # 1) 无论大框还是小框，可见控制柄一律仅含 4 个角点（不绘制 4 个边中点方块）
+        assert set(canvas._visible_handles_for_box(80.0, 60.0, 220.0, 180.0).keys()) == {
+            "nw",
+            "ne",
+            "se",
+            "sw",
+        }
+        assert set(canvas._visible_handles_for_box(250.0, 180.0, 266.0, 196.0).keys()) == {
+            "nw",
+            "ne",
+            "se",
+            "sw",
+        }
+
+        # 2) 像素校验：外侧有白色单边描边，框内贴边处无白色内描边，底边中点无白色中点方块
+        img = canvas.viewport().grab().toImage()
+        mid_bottom = canvas.mapFromScene(QPointF(150.0, 180.0))
+        # 底边外侧 +2px 应检测到外侧白色描边（亮度高）
+        outer_lum_max = max(
+            0.299 * img.pixelColor(mid_bottom.x(), mid_bottom.y() + dy).red()
+            + 0.587 * img.pixelColor(mid_bottom.x(), mid_bottom.y() + dy).green()
+            + 0.114 * img.pixelColor(mid_bottom.x(), mid_bottom.y() + dy).blue()
+            for dy in (1, 2, 3)
+        )
+        assert outer_lum_max >= 170.0
+        # 底边内侧 -3px 应保持深色底图（绝无白色内描边，也无 10px 边中点大方块侵入）
+        inner_c = img.pixelColor(mid_bottom.x(), mid_bottom.y() - 3)
+        inner_lum = 0.299 * inner_c.red() + 0.587 * inner_c.green() + 0.114 * inner_c.blue()
+        assert inner_lum < 90.0
+        # 右下角圆点中心应为白色填充圆点
+        se_vp = canvas.mapFromScene(QPointF(220.0, 180.0))
+        se_c = img.pixelColor(se_vp.x(), se_vp.y())
+        assert min(se_c.red(), se_c.green(), se_c.blue()) >= 220
+
+        # 3) 交互校验：四角优先命中，边上任意非角区域可直接命中对应单边，框内中心不误触手柄
+        assert canvas._hit_test_handle(QPointF(80.0, 60.0)) == "nw"
+        assert canvas._hit_test_handle(QPointF(220.0, 180.0)) == "se"
+        assert canvas._hit_test_handle(QPointF(135.0, 60.0)) == "n"
+        assert canvas._hit_test_handle(QPointF(150.0, 180.0)) == "s"
+        assert canvas._hit_test_handle(QPointF(80.0, 110.0)) == "w"
+        assert canvas._hit_test_handle(QPointF(220.0, 120.0)) == "e"
+        assert canvas._hit_test_handle(QPointF(150.0, 120.0)) is None
+
+        # 直接拖动右边线应仅调整 x2，保持 x1/y1/y2 不变
+        committed: list[tuple[int, float, float, float, float]] = []
+        canvas.box_geometry_committed.connect(lambda *a: committed.append(a))
+        e_start = canvas.mapFromScene(QPointF(220.0, 120.0))
+        e_end = canvas.mapFromScene(QPointF(248.0, 125.0))
+        QTest.mousePress(canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, e_start)
+        QTest.mouseMove(canvas.viewport(), e_end)
+        QTest.mouseRelease(canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, e_end)
+        qt_app.processEvents()
+        assert len(committed) == 1
+        assert committed[0][0] == 0
+        assert committed[0][1] == pytest.approx(80.0, abs=1.0)
+        assert committed[0][2] == pytest.approx(60.0, abs=1.0)
+        assert committed[0][3] == pytest.approx(248.0, abs=2.0)
+        assert committed[0][4] == pytest.approx(180.0, abs=1.0)
+
+        # 4) 极小框（16×16）保留四角命中，屏蔽单边热区以保护整框拖动空间
+        canvas.select_box(1, emit_signal=False)
+        assert canvas._hit_test_handle(QPointF(250.0, 180.0)) == "nw"
+        assert canvas._hit_test_handle(QPointF(258.0, 188.0)) is None
+        assert canvas._hit_test_handle(QPointF(258.0, 180.0)) is None
+    finally:
+        canvas.close()
