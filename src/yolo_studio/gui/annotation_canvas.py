@@ -90,6 +90,60 @@ def clamp_box_opacity(fill: object, stroke: object) -> tuple[int, int]:
     s_val = max(MIN_BOX_STROKE_OPACITY, min(MAX_BOX_STROKE_OPACITY, s_val))
     return f_val, s_val
 
+
+# 目标框类别标签默认字号与位置预设（参考 X-AnyLabeling 紧凑框内风格，降低密集小目标遮挡）
+DEFAULT_LABEL_FONT_SIZE = 8
+MIN_LABEL_FONT_SIZE = 6
+MAX_LABEL_FONT_SIZE = 14
+LABEL_POSITION_INSIDE = "inside"
+LABEL_POSITION_OUTSIDE = "outside"
+DEFAULT_LABEL_POSITION = LABEL_POSITION_INSIDE
+LABEL_POSITION_PRESETS: tuple[tuple[str, str], ...] = (
+    (LABEL_POSITION_INSIDE, "框内左上角（默认，X-AnyLabeling 风格）"),
+    (LABEL_POSITION_OUTSIDE, "框外上方（悬浮角标）"),
+)
+_LABEL_POSITION_KEYS: frozenset[str] = frozenset(k for k, _n in LABEL_POSITION_PRESETS)
+
+
+def clamp_label_font_size(size: object) -> int:
+    """将目标框类别标签字号规范化到合法范围 `[6, 14]`（pt），非法值回退为默认 `8`。"""
+    try:
+        val = int(round(float(size)))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return DEFAULT_LABEL_FONT_SIZE
+    return max(MIN_LABEL_FONT_SIZE, min(MAX_LABEL_FONT_SIZE, val))
+
+
+def normalize_label_position(position: object) -> str:
+    """将目标框类别标签位置规范化为 `inside`（框内左上角）或 `outside`（框外上方），未知值回退框内。"""
+    text = str(position or "").strip().lower()
+    return text if text in _LABEL_POSITION_KEYS else DEFAULT_LABEL_POSITION
+
+
+def label_text_color_for_bg(bg_color: QColor) -> QColor:
+    """按标签底色感知亮度自动选择高对比文字色（标准深/中底色用纯白，极亮自定义底色用深灰）。"""
+    luma = 0.299 * bg_color.red() + 0.587 * bg_color.green() + 0.114 * bg_color.blue()
+    return QColor("#111827") if luma >= 175.0 else QColor(255, 255, 255)
+
+
+def compute_label_rect_screen(
+    y1: float,
+    tw: float,
+    th: float,
+    inv: float,
+    *,
+    inside: bool,
+) -> QRectF:
+    """计算标签底块相对框左上角 `(x1, y1)` 的屏幕逻辑像素矩形。
+
+    - `inside=True`：紧贴框内左上角 `(0, 0)`，不向框外突出；
+    - `inside=False`：置于框外正上方，若贴近图像顶边导致出界则自动内折至 `(0, 0)`。
+    """
+    if inside:
+        return QRectF(0.0, 0.0, tw, th)
+    top_y = -th - 1.0 if (y1 / max(inv, 1e-6)) >= (th + 2.0) else 0.0
+    return QRectF(0.0, top_y, tw, th)
+
 # 十字准星虚线长度预设：(配置键, 中文显示名, (实线段像素, 空隙像素))，像素均为屏幕像素。
 # 配置键持久化在全局设置 `workbench_crosshair_dash` 中，不可随意改名；未知键回退 `DEFAULT_CROSSHAIR_DASH`。
 CROSSHAIR_DASH_PRESETS: tuple[tuple[str, str, tuple[float, float]], ...] = (
@@ -282,6 +336,9 @@ class AnnotationCanvasView(QGraphicsView):
         self._mode: str = self.MODE_EDIT
         self._active_label: str = ""
         self._show_labels: bool = True
+        # 目标框类别标签字号（pt，默认 8 参考 X-AnyLabeling）与位置（默认 inside 框内左上角）
+        self._label_font_size: int = DEFAULT_LABEL_FONT_SIZE
+        self._label_position: str = DEFAULT_LABEL_POSITION
         self._always_show_crosshair: bool = False
         # 十字准星颜色配置键（见 `CROSSHAIR_COLOR_PRESETS`），由工作台按全局设置写入
         self._crosshair_color_key: str = DEFAULT_CROSSHAIR_COLOR
@@ -549,6 +606,30 @@ class AnnotationCanvasView(QGraphicsView):
     def set_show_labels(self, visible: bool) -> None:
         """切换是否渲染矩形框左上角标签与置信度角标。"""
         self._show_labels = bool(visible)
+        self.viewport().update()
+
+    def label_font_size(self) -> int:
+        """返回当前画布目标框类别标签字号（pt，范围 `6 ~ 14`，默认 `8`）。"""
+        return self._label_font_size
+
+    def set_label_font_size(self, size: int) -> None:
+        """设置目标框类别标签字号（自动夹紧至 `[6, 14]` pt）；取值未变化时不触发重绘。"""
+        clamped = clamp_label_font_size(size)
+        if clamped == self._label_font_size:
+            return
+        self._label_font_size = clamped
+        self.viewport().update()
+
+    def label_position(self) -> str:
+        """返回当前目标框类别标签位置配置（`inside` 框内左上角 / `outside` 框外上方）。"""
+        return self._label_position
+
+    def set_label_position(self, position: str) -> None:
+        """设置目标框类别标签位置（`inside` / `outside`）；取值未变化时不触发重绘。"""
+        normalized = normalize_label_position(position)
+        if normalized == self._label_position:
+            return
+        self._label_position = normalized
         self.viewport().update()
 
     def always_show_crosshair(self) -> bool:
@@ -2282,10 +2363,14 @@ class AnnotationCanvasView(QGraphicsView):
         if self._onion_skin_visible and self._onion_skin_boxes:
             self._paint_onion_skin_boxes(painter, inv)
 
-        # 绘制全部已有矩形框（选中框置顶后绘，确保手柄与高亮不被覆盖）
+        # 绘制全部已有矩形框：分三层绘制（全部框体 → 全部标签 → 选中框控制手柄），
+        # 防止相邻框描边切穿标签文字，并确保悬停/选中框标签置顶、控制手柄永不被框内标签遮挡。
         order = [i for i in range(len(self._boxes)) if i not in self._selected_indices]
         order.extend(sorted(i for i in self._selected_indices if 0 <= i < len(self._boxes)))
 
+        visible_items: list[
+            tuple[int, RectAnnotation, float, float, float, float, bool, bool, bool, bool]
+        ] = []
         for idx in order:
             if not self.is_box_visible(idx):
                 continue
@@ -2310,7 +2395,13 @@ class AnnotationCanvasView(QGraphicsView):
                 x1, y1, x2, y2 = self._multi_drag_previews[idx]
             else:
                 x1, y1, x2, y2 = box.x1, box.y1, box.x2, box.y2
-            self._paint_box(
+            visible_items.append(
+                (idx, box, x1, y1, x2, y2, is_sel, is_hover, is_locked, is_single_drag)
+            )
+
+        # 第 1 层：绘制所有可见目标框填充与边框
+        for _idx, box, x1, y1, x2, y2, is_sel, is_hover, is_locked, _is_drag in visible_items:
+            self._paint_box_frame(
                 painter,
                 box,
                 x1,
@@ -2321,7 +2412,39 @@ class AnnotationCanvasView(QGraphicsView):
                 is_sel=is_sel,
                 is_hover=is_hover,
                 is_locked=is_locked,
+            )
+
+        # 第 2 层：绘制目标框类别标签（普通框 → 悬停框 → 选中框，重叠时当前目标文字始终最前）
+        label_items = sorted(
+            visible_items,
+            key=lambda item: (2 if item[6] else (1 if item[7] else 0)),
+        )
+        for _idx, box, x1, y1, x2, y2, is_sel, _is_hover, is_locked, is_single_drag in label_items:
+            self._paint_box_label(
+                painter,
+                box,
+                x1,
+                y1,
+                x2,
+                y2,
+                inv,
+                is_sel=is_sel,
+                is_locked=is_locked,
                 show_live_size=is_single_drag,
+            )
+
+        # 第 3 层：绘制单选未锁定框的控制手柄（置于标签之上，避免框内左上角标签覆盖 nw 手柄）
+        for _idx, box, x1, y1, x2, y2, is_sel, _is_hover, is_locked, _is_drag in visible_items:
+            self._paint_box_handles(
+                painter,
+                box,
+                x1,
+                y1,
+                x2,
+                y2,
+                inv,
+                is_sel=is_sel,
+                is_locked=is_locked,
             )
 
         # 编辑模式 Shift/Ctrl 橡皮筋框选视觉反馈
@@ -2359,7 +2482,9 @@ class AnnotationCanvasView(QGraphicsView):
                 size_tip = f"{int(round(dx2 - dx1))}×{int(round(dy2 - dy1))}"
                 if self._active_label:
                     size_tip = f"{self._active_label}  {size_tip}"
-                self._paint_tag_pill(painter, dx1, dy1, size_tip, QColor(r, g, b, 230), inv)
+                self._paint_tag_pill(
+                    painter, dx1, dy1, size_tip, QColor(r, g, b, 230), inv, inside=False
+                )
 
         # SAM 点选标注模式：十字准星、悬停/草稿半透明轮廓掩码、实时预览框与正负提示点渲染
         if self._mode == self.MODE_SAM_POINT:
@@ -2387,7 +2512,9 @@ class AnnotationCanvasView(QGraphicsView):
                 hover_tip = f"{int(round(hx2 - hx1))}×{int(round(hy2 - hy1))} · 点击锁定"
                 if self._active_label:
                     hover_tip = f"{self._active_label}  {hover_tip}"
-                self._paint_tag_pill(painter, hx1, hy1, hover_tip, QColor(r, g, b, 200), inv)
+                self._paint_tag_pill(
+                    painter, hx1, hy1, hover_tip, QColor(r, g, b, 200), inv, inside=False
+                )
 
             if self._sam_preview_rect is not None:
                 px1, py1, px2, py2 = self._sam_preview_rect
@@ -2410,7 +2537,9 @@ class AnnotationCanvasView(QGraphicsView):
                 size_tip = f"{int(round(px2 - px1))}×{int(round(py2 - py1))} · Enter确认"
                 if self._active_label:
                     size_tip = f"{self._active_label}  {size_tip}"
-                self._paint_tag_pill(painter, px1, py1, size_tip, QColor(r, g, b, 238), inv)
+                self._paint_tag_pill(
+                    painter, px1, py1, size_tip, QColor(r, g, b, 238), inv, inside=False
+                )
 
             dot_r = 5.5 * inv
             cross_r = 2.6 * inv
@@ -2551,7 +2680,7 @@ class AnnotationCanvasView(QGraphicsView):
             if tag_text:
                 pill_bg = QColor(color)
                 pill_bg.setAlpha(228)
-                self._paint_tag_pill(painter, ox1, oy1, tag_text, pill_bg, inv)
+                self._paint_tag_pill(painter, ox1, oy1, tag_text, pill_bg, inv, inside=False)
 
         for gt_idx, badge in self._audit_flagged_gt.items():
             if not (0 <= gt_idx < len(self._boxes)) or not badge or not self.is_box_visible(gt_idx):
@@ -2777,7 +2906,7 @@ class AnnotationCanvasView(QGraphicsView):
         )
         painter.restore()
 
-    def _paint_box(
+    def _paint_box_frame(
         self,
         painter: QPainter,
         box: RectAnnotation,
@@ -2790,8 +2919,8 @@ class AnnotationCanvasView(QGraphicsView):
         is_sel: bool,
         is_hover: bool,
         is_locked: bool = False,
-        show_live_size: bool = False,
     ) -> None:
+        """绘制单个矩形目标框的半透明填充与外边框（不含类别标签与控制手柄）。"""
         r, g, b = label_color_rgb(box.label)
         rect_f = QRectF(x1, y1, x2 - x1, y2 - y1)
 
@@ -2821,9 +2950,28 @@ class AnnotationCanvasView(QGraphicsView):
             painter.setPen(QPen(QColor(r, g, b, line_alpha), line_w, pen_style))
             painter.drawRect(rect_f)
 
+    def _paint_box_label(
+        self,
+        painter: QPainter,
+        box: RectAnnotation,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        inv: float,
+        *,
+        is_sel: bool,
+        is_locked: bool = False,
+        show_live_size: bool = False,
+    ) -> None:
+        """绘制单个目标框的实时尺寸提示或类别标签（默认位于框内左上角，参考 X-AnyLabeling 样式）。"""
+        r, g, b = label_color_rgb(box.label)
+        stroke_ratio = self._box_stroke_opacity / 100.0
         if show_live_size:
             size_text = f"{box.label}  {int(round(x2 - x1))}×{int(round(y2 - y1))}"
-            self._paint_tag_pill(painter, x1, y1, size_text, QColor(r, g, b, 240), inv)
+            self._paint_tag_pill(
+                painter, x1, y1, size_text, QColor(r, g, b, 232), inv, inside=False
+            )
         elif self._show_labels:
             tag = box.label
             if box.score is not None:
@@ -2834,13 +2982,27 @@ class AnnotationCanvasView(QGraphicsView):
                 tag += " ⌖"
             if is_locked:
                 tag += " [锁]"
-            tag_alpha = int(round(232 * max(0.45, stroke_ratio)))
+            tag_alpha = int(round(215 * max(0.45, stroke_ratio)))
             self._paint_tag_pill(painter, x1, y1, tag, QColor(r, g, b, tag_alpha), inv)
         elif is_sel and is_locked:
-            self._paint_tag_pill(painter, x1, y1, f"{box.label} [锁]", QColor(87, 96, 106, 220), inv)
+            self._paint_tag_pill(painter, x1, y1, f"{box.label} [锁]", QColor(87, 96, 106, 210), inv)
 
-        # 仅在编辑模式下为单选且未锁定框渲染控制手柄，避免多选/锁定/画框模式下误导拖动
+    def _paint_box_handles(
+        self,
+        painter: QPainter,
+        box: RectAnnotation,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        inv: float,
+        *,
+        is_sel: bool,
+        is_locked: bool = False,
+    ) -> None:
+        """在编辑模式下为单选且未锁定框绘制控制手柄（位于最顶层，防止被框内标签遮挡）。"""
         if is_sel and len(self._selected_indices) <= 1 and self._mode == self.MODE_EDIT and not is_locked:
+            r, g, b = label_color_rgb(box.label)
             scale = max(self._logical_scale(), 1e-4)
             min_dim_px = min((x2 - x1) * scale, (y2 - y1) * scale)
             hs = (3.4 if min_dim_px < 22.0 else 4.6) * inv
@@ -2857,24 +3019,35 @@ class AnnotationCanvasView(QGraphicsView):
         text: str,
         bg_color: QColor,
         inv: float,
+        *,
+        inside: bool | None = None,
     ) -> None:
-        """以恒定屏幕像素字号绘制标签角标（靠近图像顶部时自动内折至框内左上角）。"""
+        """以恒定屏幕像素字号绘制目标框标签（参考 X-AnyLabeling，默认 8pt Arial 紧凑直角置于框内左上角）。
+
+        参数：
+            `inside` 为 `None` 时遵循当前画布 `label_position()` 设置；草稿尺寸/SAM 提示等瞬态角标
+            显式传入 `inside=False` 使其悬浮在框外上方，避免遮挡正在精调的局部区域。
+        """
+        use_inside = (
+            self._label_position == LABEL_POSITION_INSIDE if inside is None else bool(inside)
+        )
         painter.save()
         painter.translate(x1, y1)
         painter.scale(inv, inv)
-        font = QFont("Microsoft YaHei UI", 9, QFont.Weight.DemiBold)
+        font = QFont("Arial", self._label_font_size, QFont.Weight.Normal)
         painter.setFont(font)
         fm = QFontMetricsF(font)
-        pad_x = 5.0
-        pad_y = 2.0
+        pad_x = 2.5 if use_inside else 3.5
+        pad_y = 0.5 if use_inside else 1.0
         tw = fm.horizontalAdvance(text) + pad_x * 2.0
         th = fm.height() + pad_y * 2.0
-        # 若左上角距离图像顶边足够高则绘制在框外上方，否则内折进框内避免出界
-        top_y = -th - 1.0 if (y1 / max(inv, 1e-6)) >= (th + 2.0) else 1.0
-        pill = QRectF(0.0, top_y, tw, th)
+        pill = compute_label_rect_screen(y1, tw, th, inv, inside=use_inside)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(bg_color))
-        painter.drawRoundedRect(pill, 3.0, 3.0)
-        painter.setPen(QPen(QColor(255, 255, 255)))
+        if use_inside:
+            painter.drawRect(pill)
+        else:
+            painter.drawRoundedRect(pill, 2.0, 2.0)
+        painter.setPen(QPen(label_text_color_for_bg(bg_color)))
         painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
         painter.restore()

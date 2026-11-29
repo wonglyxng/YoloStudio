@@ -5,7 +5,7 @@
     - **AI 大模型**：配置模型接口、内置预设、Base URL、模型名称、思考/推理级别防呆联动、
       API Key 与环境变量检测状态以及一键连通性测试；
     - **本地视觉模型**：配置全局共享的 SAM 2.1 默认权重、SAM 3 权重路径与默认 GPU 加速偏好；
-    - **通用设置**：配置标注工作台默认行为（自动保存、显示标签、保持视野、十字准星颜色/线型/虚线长度/描边）、记住上次目录与恢复默认。
+    - **通用设置**：配置标注工作台默认行为（自动保存、显示标签、标签位置/字号、保持视野、十字准星颜色/线型/虚线长度/描边）、记住上次目录与恢复默认。
 
 运行环境与协作边界：
     运行于 PyQt6 主线程，编辑期间仅操作临时控件副本；点击「应用」或「确定」时才原子写回
@@ -35,6 +35,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -57,8 +58,14 @@ from yolo_studio.core.trainer import DeviceInfo
 from yolo_studio.gui.annotation_canvas import (
     CROSSHAIR_COLOR_PRESETS,
     CROSSHAIR_DASH_PRESETS,
+    DEFAULT_LABEL_FONT_SIZE,
+    LABEL_POSITION_PRESETS,
+    MAX_LABEL_FONT_SIZE,
+    MIN_LABEL_FONT_SIZE,
+    clamp_label_font_size,
     normalize_crosshair_color_key,
     normalize_crosshair_dash_key,
+    normalize_label_position,
 )
 from yolo_studio.gui.app_settings import (
     AppPreferences,
@@ -401,6 +408,29 @@ class SettingsDialog(QDialog):
         self.wb_keep_view_chk = QCheckBox("默认开启「保持视野」（切图保留缩放倍率与观察位置）")
         wb_form.addRow("自动保存:", self.wb_auto_save_chk)
         wb_form.addRow("画布显示:", self.wb_show_labels_chk)
+
+        label_style_row = QHBoxLayout()
+        label_style_row.setContentsMargins(0, 0, 0, 0)
+        label_style_row.setSpacing(10)
+        self.wb_label_position_combo = QComboBox()
+        self.wb_label_position_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.wb_label_position_combo.setMinimumContentsLength(14)
+        for pos_key, pos_name in LABEL_POSITION_PRESETS:
+            self.wb_label_position_combo.addItem(pos_name, pos_key)
+        self.wb_label_font_size_spin = QSpinBox()
+        self.wb_label_font_size_spin.setRange(MIN_LABEL_FONT_SIZE, MAX_LABEL_FONT_SIZE)
+        self.wb_label_font_size_spin.setValue(DEFAULT_LABEL_FONT_SIZE)
+        self.wb_label_font_size_spin.setSuffix(" pt")
+        self.wb_label_font_size_spin.setToolTip(
+            "画布目标框类别文字字号（默认 8 pt，参考 X-AnyLabeling 紧凑风格）"
+        )
+        label_style_row.addWidget(self.wb_label_position_combo)
+        label_style_row.addWidget(QLabel("字号:"))
+        label_style_row.addWidget(self.wb_label_font_size_spin)
+        label_style_row.addStretch(1)
+        wb_form.addRow("标签样式:", label_style_row)
         wb_form.addRow("连续帧视野:", self.wb_keep_view_chk)
 
         crosshair_box = QVBoxLayout()
@@ -546,6 +576,11 @@ class SettingsDialog(QDialog):
 
             self.wb_auto_save_chk.setChecked(prefs.workbench_auto_save)
             self.wb_show_labels_chk.setChecked(prefs.workbench_show_labels)
+            label_pos_idx = self.wb_label_position_combo.findData(
+                normalize_label_position(prefs.workbench_label_position)
+            )
+            self.wb_label_position_combo.setCurrentIndex(max(0, label_pos_idx))
+            self.wb_label_font_size_spin.setValue(clamp_label_font_size(prefs.workbench_label_font_size))
             self.wb_keep_view_chk.setChecked(prefs.workbench_keep_view)
             color_idx = self.wb_crosshair_color_combo.findData(
                 normalize_crosshair_color_key(prefs.workbench_crosshair_color)
@@ -592,6 +627,8 @@ class SettingsDialog(QDialog):
             sam3_weights_path=self.sam3_weights_picker.text().strip(),
             workbench_auto_save=self.wb_auto_save_chk.isChecked(),
             workbench_show_labels=self.wb_show_labels_chk.isChecked(),
+            workbench_label_font_size=clamp_label_font_size(self.wb_label_font_size_spin.value()),
+            workbench_label_position=normalize_label_position(self.wb_label_position_combo.currentData()),
             workbench_keep_view=self.wb_keep_view_chk.isChecked(),
             workbench_crosshair_color=normalize_crosshair_color_key(
                 self.wb_crosshair_color_combo.currentData()

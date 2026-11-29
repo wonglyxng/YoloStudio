@@ -42,9 +42,13 @@ from yolo_studio.gui.annotation_canvas import (
     DEFAULT_BOX_STROKE_OPACITY,
     DEFAULT_CROSSHAIR_COLOR,
     DEFAULT_CROSSHAIR_DASH,
+    DEFAULT_LABEL_FONT_SIZE,
+    DEFAULT_LABEL_POSITION,
     clamp_box_opacity,
+    clamp_label_font_size,
     normalize_crosshair_color_key,
     normalize_crosshair_dash_key,
+    normalize_label_position,
 )
 
 APP_SETTINGS_KEY = "app/global_settings_json"
@@ -105,6 +109,9 @@ class AppPreferences:
     # 通用偏好设置
     workbench_auto_save: bool = True
     workbench_show_labels: bool = True
+    # 目标框标签字号（pt，范围 6~14，默认 8 参考 X-AnyLabeling）与位置（inside 框内 / outside 框外上方）
+    workbench_label_font_size: int = DEFAULT_LABEL_FONT_SIZE
+    workbench_label_position: str = DEFAULT_LABEL_POSITION
     workbench_keep_view: bool = False
     # 十字准星颜色配置键，取值见 `annotation_canvas.CROSSHAIR_COLOR_PRESETS`，未知值回退白色
     workbench_crosshair_color: str = DEFAULT_CROSSHAIR_COLOR
@@ -302,6 +309,8 @@ class AppSettingsStore(QObject):
         updated.sam3_weights_path = updated.sam3_weights_path.strip()
         updated.workbench_crosshair_color = normalize_crosshair_color_key(updated.workbench_crosshair_color)
         updated.workbench_crosshair_dash = normalize_crosshair_dash_key(updated.workbench_crosshair_dash)
+        updated.workbench_label_font_size = clamp_label_font_size(updated.workbench_label_font_size)
+        updated.workbench_label_position = normalize_label_position(updated.workbench_label_position)
         updated.workbench_box_fill_opacity, updated.workbench_box_stroke_opacity = clamp_box_opacity(
             updated.workbench_box_fill_opacity,
             updated.workbench_box_stroke_opacity,
@@ -324,6 +333,8 @@ class AppSettingsStore(QObject):
         gen_diff = (
             old.workbench_auto_save != updated.workbench_auto_save
             or old.workbench_show_labels != updated.workbench_show_labels
+            or old.workbench_label_font_size != updated.workbench_label_font_size
+            or old.workbench_label_position != updated.workbench_label_position
             or old.workbench_keep_view != updated.workbench_keep_view
             or old.workbench_crosshair_color != updated.workbench_crosshair_color
             or old.workbench_crosshair_dashed != updated.workbench_crosshair_dashed
@@ -390,6 +401,8 @@ class AppSettingsStore(QObject):
             "sam3_weights_path": p.sam3_weights_path.strip(),
             "workbench_auto_save": bool(p.workbench_auto_save),
             "workbench_show_labels": bool(p.workbench_show_labels),
+            "workbench_label_font_size": clamp_label_font_size(p.workbench_label_font_size),
+            "workbench_label_position": normalize_label_position(p.workbench_label_position),
             "workbench_keep_view": bool(p.workbench_keep_view),
             "workbench_crosshair_color": normalize_crosshair_color_key(p.workbench_crosshair_color),
             "workbench_crosshair_dashed": bool(p.workbench_crosshair_dashed),
@@ -460,6 +473,10 @@ class AppSettingsStore(QObject):
                 prefs.workbench_auto_save = bool(state["workbench_auto_save"])
             if "workbench_show_labels" in state:
                 prefs.workbench_show_labels = bool(state["workbench_show_labels"])
+            if "workbench_label_font_size" in state:
+                prefs.workbench_label_font_size = clamp_label_font_size(state["workbench_label_font_size"])
+            if "workbench_label_position" in state:
+                prefs.workbench_label_position = normalize_label_position(state["workbench_label_position"])
             if "workbench_keep_view" in state:
                 prefs.workbench_keep_view = bool(state["workbench_keep_view"])
             if "workbench_crosshair_color" in state:

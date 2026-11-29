@@ -4406,3 +4406,125 @@ def test_workbench_sequential_visibility_stack_checkbox_and_solo_inspect(
     finally:
         assert win.labeling_tab.prepare_for_close() is True
         win.close()
+
+
+def test_canvas_label_style_defaults_inside_placement_and_settings_persistence(
+    qt_app: QApplication, tmp_path: Path
+) -> None:
+    """验证参考 X-AnyLabeling 的框内紧凑标签默认样式、像素绘制落位及全局设置持久化同步。"""
+    from PyQt6.QtGui import QColor, QImage, QPainter, QPixmap
+    from yolo_studio.core.annotation_io import RectAnnotation
+    from yolo_studio.gui.annotation_canvas import (
+        DEFAULT_LABEL_FONT_SIZE,
+        DEFAULT_LABEL_POSITION,
+        LABEL_POSITION_INSIDE,
+        LABEL_POSITION_OUTSIDE,
+        clamp_label_font_size,
+        compute_label_rect_screen,
+        label_text_color_for_bg,
+        normalize_label_position,
+    )
+    from yolo_studio.gui.settings_dialog import PAGE_GENERAL, SettingsDialog
+
+    # 1) 工具函数默认值、边界夹紧与高对比文字色校验
+    assert DEFAULT_LABEL_FONT_SIZE == 8
+    assert DEFAULT_LABEL_POSITION == LABEL_POSITION_INSIDE
+    assert clamp_label_font_size(2) == 6
+    assert clamp_label_font_size(99) == 14
+    assert clamp_label_font_size("bad") == 8
+    assert normalize_label_position("OUTSIDE") == LABEL_POSITION_OUTSIDE
+    assert normalize_label_position("unknown") == LABEL_POSITION_INSIDE
+    assert label_text_color_for_bg(QColor(220, 38, 38)) == QColor(255, 255, 255)
+    assert label_text_color_for_bg(QColor(234, 179, 8)) == QColor("#111827")
+
+    # 2) 标签矩形坐标：inside 紧贴框内 (0, 0)；outside 位于框外上方，贴顶边时自动内折
+    in_rect = compute_label_rect_screen(y1=80.0, tw=44.0, th=13.0, inv=1.0, inside=True)
+    assert in_rect.left() == 0.0 and in_rect.top() == 0.0
+    out_rect = compute_label_rect_screen(y1=80.0, tw=44.0, th=13.0, inv=1.0, inside=False)
+    assert out_rect.top() == pytest.approx(-14.0)
+    out_fold = compute_label_rect_screen(y1=4.0, tw=44.0, th=13.0, inv=1.0, inside=False)
+    assert out_fold.top() == 0.0
+
+    # 3) 画布默认启用 8pt + 框内左上角，并实际渲染验证框内/框外落位互不越界
+    win = _make_window(tmp_path)
+    try:
+        canvas = win.labeling_tab.canvas
+        assert canvas.label_font_size() == 8
+        assert canvas.label_position() == LABEL_POSITION_INSIDE
+
+        bg_img = QImage(320, 240, QImage.Format.Format_ARGB32)
+        bg_img.fill(QColor(24, 30, 38))
+        canvas.resize(360, 280)
+        canvas.set_image(QPixmap.fromImage(bg_img), 320, 240, auto_fit=False)
+        canvas.resetTransform()
+        canvas.set_box_opacity(fill=0, stroke=100)
+        canvas.set_boxes([RectAnnotation(label="monster", x1=60, y1=80, x2=180, y2=160)])
+
+        def _count_non_bg(img: QImage, x0: int, y0: int, w: int, h: int) -> int:
+            cnt = 0
+            for yy in range(max(0, y0), min(img.height(), y0 + h)):
+                for xx in range(max(0, x0), min(img.width(), x0 + w)):
+                    c = img.pixelColor(xx, yy)
+                    if abs(c.red() - 24) + abs(c.green() - 30) + abs(c.blue() - 38) > 25:
+                        cnt += 1
+            return cnt
+
+        def _measure_regions() -> tuple[int, int]:
+            canvas.set_box_opacity(fill=0, stroke=100)
+            canvas.centerOn(160.0, 120.0)
+            p_tl = canvas.mapFromScene(60.0, 80.0)
+            out = QImage(canvas.viewport().size(), QImage.Format.Format_ARGB32)
+            out.fill(QColor(0, 0, 0))
+            painter = QPainter(out)
+            try:
+                canvas.render(painter)
+            finally:
+                painter.end()
+            above = _count_non_bg(out, p_tl.x() + 4, p_tl.y() - 12, 32, 9)
+            inside = _count_non_bg(out, p_tl.x() + 4, p_tl.y() + 3, 32, 9)
+            return above, inside
+
+        # 框内模式：框顶上方留空区保持底色，框内左上角被标签底块与文字覆盖
+        above_inside, inside_inside = _measure_regions()
+        assert above_inside == 0
+        assert inside_inside > 120
+
+        # 4) 通过设置弹窗切换为 10pt + 框外上方并持久化验证跨会话恢复
+        dlg = SettingsDialog(win.settings_store, tmp_path, initial_page=PAGE_GENERAL, parent=win)
+        try:
+            assert dlg.wb_label_font_size_spin.value() == 8
+            assert dlg.wb_label_position_combo.currentData() == LABEL_POSITION_INSIDE
+            dlg.wb_label_font_size_spin.setValue(10)
+            dlg.wb_label_position_combo.setCurrentIndex(
+                dlg.wb_label_position_combo.findData(LABEL_POSITION_OUTSIDE)
+            )
+            dlg.apply_changes()
+        finally:
+            dlg.close()
+        qt_app.processEvents()
+
+        assert win.settings_store.preferences.workbench_label_font_size == 10
+        assert win.settings_store.preferences.workbench_label_position == LABEL_POSITION_OUTSIDE
+        assert canvas.label_font_size() == 10
+        assert canvas.label_position() == LABEL_POSITION_OUTSIDE
+
+        above_outside, inside_outside = _measure_regions()
+        assert above_outside > 120
+        assert inside_outside == 0
+
+        win.settings_store.save(win.settings, force=True)
+        win.settings.sync()
+    finally:
+        assert win.labeling_tab.prepare_for_close() is True
+        win.close()
+
+    # 重建窗口后配置自动恢复
+    win2 = _make_window(tmp_path)
+    try:
+        assert win2.settings_store.preferences.workbench_label_font_size == 10
+        assert win2.settings_store.preferences.workbench_label_position == LABEL_POSITION_OUTSIDE
+        assert win2.labeling_tab.canvas.label_font_size() == 10
+        assert win2.labeling_tab.canvas.label_position() == LABEL_POSITION_OUTSIDE
+    finally:
+        assert win2.labeling_tab.prepare_for_close() is True
+        win2.close()

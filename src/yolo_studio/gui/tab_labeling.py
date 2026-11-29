@@ -1463,8 +1463,10 @@ class LabelingStudioTab(QWidget):
         center_lay.addWidget(self.audit_banner)
 
         self.canvas = AnnotationCanvasView()
-        # 启动即按全局设置应用准星颜色、线型与描边，后续变更由 `general_changed` 信号同步
+        # 启动即按全局设置应用准星样式、标签样式与透明度，后续变更由 `general_changed` 信号同步
         _init_prefs = self.settings_store.preferences
+        self.canvas.set_label_font_size(_init_prefs.workbench_label_font_size)
+        self.canvas.set_label_position(_init_prefs.workbench_label_position)
         self.canvas.set_crosshair_color(_init_prefs.workbench_crosshair_color)
         self.canvas.set_crosshair_style(
             dashed=_init_prefs.workbench_crosshair_dashed, halo=_init_prefs.workbench_crosshair_halo
@@ -2486,9 +2488,11 @@ class LabelingStudioTab(QWidget):
         self._review_guidance_provider = provider
 
     def apply_general_preferences(self, prefs: AppPreferences) -> None:
-        """将全局通用设置中的工作台默认偏好应用到工具栏复选框、准星样式、透明度与画后搜类开关。"""
+        """将全局通用设置中的工作台默认偏好应用到工具栏复选框、标签样式、准星样式、透明度与画后搜类开关。"""
         self.auto_save_chk.setChecked(bool(prefs.workbench_auto_save))
         self.show_labels_chk.setChecked(bool(prefs.workbench_show_labels))
+        self.canvas.set_label_font_size(prefs.workbench_label_font_size)
+        self.canvas.set_label_position(prefs.workbench_label_position)
         self.keep_view_chk.setChecked(bool(prefs.workbench_keep_view))
         self.canvas.set_crosshair_color(prefs.workbench_crosshair_color)
         self.canvas.set_crosshair_style(
