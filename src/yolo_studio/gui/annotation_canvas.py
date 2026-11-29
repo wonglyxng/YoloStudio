@@ -603,15 +603,28 @@ class AnnotationCanvasView(QGraphicsView):
         """返回当前按类别隐藏的类别名集合副本。"""
         return set(self._hidden_classes)
 
+    def _refresh_hover_after_visibility_change(self) -> None:
+        """在可见性变更后按当前画布光标重算悬停高亮，使隐藏上层框后下层框立即获得穿透高亮。"""
+        if self._mode == self.MODE_EDIT and self._cursor_scene_pos is not None:
+            self._hover_handle = self._hit_test_handle(self._cursor_scene_pos)
+            self._hover_idx = (
+                self._selected_idx
+                if self._hover_handle
+                else self._hit_test_box(self._cursor_scene_pos)
+            )
+            self._update_cursor_for_hover()
+        elif self._hover_idx >= 0 and not self.is_box_visible(self._hover_idx):
+            self._hover_idx = -1
+            self._hover_handle = None
+            self._update_cursor_for_hover()
+
     def set_hidden_classes(self, labels: set[str] | list[str] | tuple[str, ...]) -> None:
         """设置按类别隐藏的集合；若当前选中框因此不可见，保持选中索引但不再绘制句柄。"""
         cleaned = {str(lbl).strip() for lbl in labels if str(lbl).strip()}
         if cleaned == self._hidden_classes:
             return
         self._hidden_classes = cleaned
-        if self._hover_idx >= 0 and not self.is_box_visible(self._hover_idx):
-            self._hover_idx = -1
-            self._hover_handle = None
+        self._refresh_hover_after_visibility_change()
         self.viewport().update()
 
     def hidden_box_indices(self) -> set[int]:
@@ -624,10 +637,31 @@ class AnnotationCanvasView(QGraphicsView):
         if cleaned == self._hidden_box_indices:
             return
         self._hidden_box_indices = cleaned
-        if self._hover_idx >= 0 and not self.is_box_visible(self._hover_idx):
-            self._hover_idx = -1
-            self._hover_handle = None
+        self._refresh_hover_after_visibility_change()
         self.viewport().update()
+
+    def hovered_visible_box_index(self) -> int:
+        """返回画布内鼠标当前指向的最顶层可见目标框索引；光标未在画布或未命中时返回 `-1`。"""
+        if self._hover_idx >= 0 and self.is_box_visible(self._hover_idx):
+            return self._hover_idx
+        if self._cursor_scene_pos is None:
+            return -1
+        return self._hit_test_box(self._cursor_scene_pos)
+
+    def hovered_hidden_box_indices(self) -> list[int]:
+        """返回画布内鼠标当前坐标覆盖到的所有不可见目标框索引（按面积由小到大排序）。"""
+        if self._cursor_scene_pos is None:
+            return []
+        pad = 4.0 * self._inv_scale()
+        px, py = self._cursor_scene_pos.x(), self._cursor_scene_pos.y()
+        hits: list[tuple[float, int]] = []
+        for idx, b in enumerate(self._boxes):
+            if self.is_box_visible(idx):
+                continue
+            if (b.x1 - pad) <= px <= (b.x2 + pad) and (b.y1 - pad) <= py <= (b.y2 + pad):
+                hits.append((b.area, idx))
+        hits.sort(key=lambda item: (item[0], item[1]))
+        return [idx for _area, idx in hits]
 
     def locked_box_indices(self) -> set[int]:
         """返回当前图已锁定（禁止拖拽与改尺寸）的框索引集合副本。"""

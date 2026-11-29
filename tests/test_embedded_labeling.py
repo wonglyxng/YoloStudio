@@ -4083,10 +4083,14 @@ def test_label_audit_dialog_avoids_dir_prefill_and_discovers_latest_best_pt(
 
 
 def test_workbench_sequential_visibility_stack_checkbox_and_solo_inspect(
-    qt_app: QApplication, tmp_path: Path
+    qt_app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证顺序隐藏(V)、倒序顺序显示(U)、一键全隐/全显(Ctrl+H)、列表复选框与逐框单显巡检([ / ])。"""
+    """验证指向/选中显隐快捷键(V/U)、列表小眼睛图标、工具条顺隐顺显、Ctrl+H 与逐框单显巡检([ / ])。"""
+    from PyQt6.QtCore import QEvent, QPoint, QPointF
+    from PyQt6.QtGui import QMouseEvent
+    from yolo_studio.gui.annotation_canvas import AnnotationCanvasView
     from yolo_studio.gui.shortcut_help_dialog import WORKBENCH_SHORTCUT_GROUPS
+    from yolo_studio.gui.tab_labeling import _SHAPE_VISIBLE_ROLE
 
     frames_dir = tmp_path / "seq_vis_frames"
     f0 = frames_dir / "f0.jpg"
@@ -4121,9 +4125,9 @@ def test_workbench_sequential_visibility_stack_checkbox_and_solo_inspect(
     _write_doc(
         f0,
         [
-            ("hero", 20.0, 20.0, 100.0, 100.0),
-            ("monster", 130.0, 40.0, 210.0, 120.0),
-            ("item", 250.0, 60.0, 330.0, 140.0),
+            ("hero", 20.0, 20.0, 140.0, 140.0),      # 外层框
+            ("monster", 40.0, 40.0, 110.0, 110.0),   # 嵌套在 hero 内部的重叠框
+            ("item", 250.0, 60.0, 330.0, 140.0),     # 远处独立框
         ],
     )
     _write_doc(
@@ -4149,87 +4153,153 @@ def test_workbench_sequential_visibility_stack_checkbox_and_solo_inspect(
         qt_app.processEvents()
         assert tab._doc is not None and len(tab._doc.boxes) == 3
 
-        # 显隐控制条在窄侧栏下保持紧凑不撑爆
+        def _move_canvas_cursor(scene_x: float, scene_y: float) -> None:
+            vp_pt = tab.canvas.mapFromScene(QPointF(scene_x, scene_y))
+            ev = QMouseEvent(
+                QEvent.Type.MouseMove,
+                QPointF(vp_pt),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            tab.canvas.mouseMoveEvent(ev)
+            qt_app.processEvents()
+
+        def _leave_canvas_cursor() -> None:
+            tab.canvas.leaveEvent(QEvent(QEvent.Type.Leave))
+            qt_app.processEvents()
+
+        def _click_eye(row: int) -> None:
+            eye_pos = tab.shape_list.eye_rect_for_row(row).center()
+            QTest.mouseClick(tab.shape_list.viewport(), Qt.MouseButton.LeftButton, pos=eye_pos)
+            qt_app.processEvents()
+
+        # 显隐控制条在窄侧栏下保持紧凑不撑爆，且列表项绝不使用原生复选框
         assert tab.box_vis_bar.sizeHint().width() <= 270
         assert tab.seq_hide_box_btn.isEnabled() is True
         assert tab.seq_show_box_btn.isEnabled() is False
         assert tab.hide_all_boxes_btn.isEnabled() is True
         assert tab.show_all_boxes_btn.isEnabled() is False
-        assert all(
-            tab.shape_list.item(i).checkState() == Qt.CheckState.Checked for i in range(3)
-        )
+        for i in range(3):
+            it = tab.shape_list.item(i)
+            assert not bool(it.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+            assert it.data(Qt.ItemDataRole.CheckStateRole) is None
+            assert it.data(_SHAPE_VISIBLE_ROLE) is True
 
-        # 1) 未选框时连续按 V 顺序隐藏 #0 -> #1 -> #2，再连续按 U 按最近隐藏倒序恢复 #2 -> #1 -> #0
+        # 1) 快捷键 V / U 严格只针对鼠标指向的或当前选中的框
+        # 1a) 光标未指向且未选中任何框：按 V 不隐藏任何框
+        _leave_canvas_cursor()
+        tab.canvas.select_box(-1, emit_signal=True)
         QTest.keyClick(tab.canvas, Qt.Key.Key_V)
         qt_app.processEvents()
-        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, True, True]
-        assert tab.shape_list.item(0).checkState() == Qt.CheckState.Unchecked
-        assert tab.seq_show_box_btn.isEnabled() is True
-        assert tab.show_all_boxes_btn.isEnabled() is True
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, True, True]
 
-        QTest.keyClick(tab.canvas, Qt.Key.Key_V)
+        # 1b) 画布悬停重叠区 (75, 75) 未点击选中：连按 V 逐层隐藏 #1(monster) -> #0(hero)，绝不波及远处 #2(item)
+        _move_canvas_cursor(75.0, 75.0)
+        assert tab.canvas.hovered_visible_box_index() == 1
         QTest.keyClick(tab.canvas, Qt.Key.Key_V)
         qt_app.processEvents()
-        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, False]
-        assert tab._hidden_box_order == [0, 1, 2]
-        assert tab.seq_hide_box_btn.isEnabled() is False
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, False, True]
+        assert tab.shape_list.item(1).data(_SHAPE_VISIBLE_ROLE) is False
+        assert tab.canvas.hovered_visible_box_index() == 0  # 自动穿透高亮下层 hero
         assert tab._dirty is False
 
-        # 按 U 倒序逐个恢复（每次只显示 1 个，而不是全部显示）
-        QTest.keyClick(tab.canvas, Qt.Key.Key_U)
-        qt_app.processEvents()
-        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, True]
-        assert tab.canvas.selected_index() == 2
-
-        # 刚恢复的 #2 当前处于选中态，再按 V 立刻将其重新藏回栈顶
         QTest.keyClick(tab.canvas, Qt.Key.Key_V)
         qt_app.processEvents()
-        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, False]
-        assert tab._hidden_box_order == [0, 1, 2]
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, True]
+        assert tab._hidden_box_order == [1, 0]
 
-        # 连续 3 次 U 依次倒序吐回 #2 -> #1 -> #0
+        # 重叠区已无可见框，原地再按 V 绝不误藏远处的 item(#2)
+        QTest.keyClick(tab.canvas, Qt.Key.Key_V)
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, True]
+
+        # 1c) 移到画布空白处 (380, 280) 且无选中：按 U 不恢复远处的隐藏框
+        _move_canvas_cursor(380.0, 280.0)
         QTest.keyClick(tab.canvas, Qt.Key.Key_U)
         qt_app.processEvents()
         assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, True]
+
+        # 1d) 回到重叠区 (75, 75) 连按 U：仅对该位置隐藏框按最近隐藏倒序逐个恢复 #0 -> #1
+        _move_canvas_cursor(75.0, 75.0)
         QTest.keyClick(tab.canvas, Qt.Key.Key_U)
         qt_app.processEvents()
-        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, True, True]
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, False, True]
+        assert tab.canvas.selected_index() == 0
         QTest.keyClick(tab.canvas, Qt.Key.Key_U)
         qt_app.processEvents()
         assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, True, True]
+        assert tab.canvas.selected_index() == 1
         assert tab._hidden_box_order == []
-        assert tab.seq_show_box_btn.isEnabled() is False
 
-        # 2) 指定选中中间框 #1 按 V 后，再按 V 自动顺延隐藏 #2、回绕隐藏 #0，按 U 倒序恢复 #0 -> #2 -> #1
-        tab.canvas.select_box(1, emit_signal=True)
+        # 1e) 画框模式下鼠标指着 item (290, 100) 按 V 同样仅隐藏鼠标指向的框
+        tab.canvas.set_mode(AnnotationCanvasView.MODE_DRAW)
+        _move_canvas_cursor(290.0, 100.0)
         QTest.keyClick(tab.canvas, Qt.Key.Key_V)
         qt_app.processEvents()
-        assert tab.canvas.selected_index() == -1
-        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, False, True]
-        QTest.keyClick(tab.canvas, Qt.Key.Key_V)
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, True, False]
+        tab.canvas.set_mode(AnnotationCanvasView.MODE_EDIT)
+
+        # 1f) 光标离开画布后，通过当前选中态按 U 恢复选中的隐藏框、按 V 隐藏选中的可见框
+        _leave_canvas_cursor()
+        tab.shape_list.setCurrentRow(2)
         qt_app.processEvents()
-        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, False, False]
-        QTest.keyClick(tab.canvas, Qt.Key.Key_V)
+        QTest.keyClick(tab.shape_list, Qt.Key.Key_U)
         qt_app.processEvents()
-        assert tab._hidden_box_order == [1, 2, 0]
-        QTest.keyClick(tab.canvas, Qt.Key.Key_U)
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, True, True]
+        QTest.keyClick(tab.shape_list, Qt.Key.Key_V)
         qt_app.processEvents()
-        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, False, False]
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, True, False]
+
+        # 1g) 鼠标悬停在右侧目标框列表行上（未点选）：按 U 恢复该行、按 V 隐藏该行
+        tab.canvas.select_box(-1, emit_signal=True)
+        row2_text_pt = QPoint(
+            tab.shape_list.eye_rect_for_row(2).right() + 20,
+            tab.shape_list.eye_rect_for_row(2).center().y(),
+        )
+        tab.shape_list.mouseMoveEvent(
+            QMouseEvent(
+                QEvent.Type.MouseMove,
+                QPointF(row2_text_pt),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        qt_app.processEvents()
+        assert tab.shape_list.hovered_row() == 2
+        QTest.keyClick(tab.shape_list, Qt.Key.Key_U)
+        qt_app.processEvents()
+        assert tab.canvas.is_box_visible(2) is True
+        QTest.keyClick(tab.shape_list, Qt.Key.Key_V)
+        qt_app.processEvents()
+        assert tab.canvas.is_box_visible(2) is False
+        tab.shape_list.leaveEvent(QEvent(QEvent.Type.Leave))
         tab.show_all_boxes_btn.click()
         qt_app.processEvents()
         assert all(tab.canvas.is_box_visible(i) for i in range(3))
 
-        # 3) Ctrl+H 一键全隐后按 U 按 #0 -> #1 -> #2 顺次恢复，再全隐后 Ctrl+H 一键全显
+        # 2) 工具条「隐(V)」/「显(U)」按钮保持顺序隐藏与最近隐藏倒序恢复，Ctrl+H 一键全隐/全显
+        tab.canvas.select_box(-1, emit_signal=True)
+        tab.seq_hide_box_btn.click()
+        tab.seq_hide_box_btn.click()
+        tab.seq_hide_box_btn.click()
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, False]
+        assert tab._hidden_box_order == [0, 1, 2]
+        tab.seq_show_box_btn.click()
+        qt_app.processEvents()
+        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, True]
+        tab.show_all_boxes_btn.click()
+        qt_app.processEvents()
+
+        # Ctrl+H 一键全隐后，点「显(U)」按 #0 -> #1 顺次恢复，再 Ctrl+H 全隐/全显
         QTest.keyClick(tab.canvas, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
         qt_app.processEvents()
         assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, False]
-        QTest.keyClick(tab.canvas, Qt.Key.Key_U)
+        tab.seq_show_box_btn.click()
         qt_app.processEvents()
         assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, False, False]
-        QTest.keyClick(tab.canvas, Qt.Key.Key_U)
-        qt_app.processEvents()
-        assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, True, False]
-        # 仍有可见框时 Ctrl+H 全隐，全隐后再按 Ctrl+H 一键全显
         QTest.keyClick(tab.canvas, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
         qt_app.processEvents()
         assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, False, False]
@@ -4247,27 +4317,28 @@ def test_workbench_sequential_visibility_stack_checkbox_and_solo_inspect(
         tab.canvas.setFocus()
         qt_app.processEvents()
 
-        # 4) 右侧目标框列表复选框直接勾选/取消勾选，且与隐藏栈完全联动
-        tab.shape_list.item(2).setCheckState(Qt.CheckState.Unchecked)
-        qt_app.processEvents()
+        # 3) 右侧目标框列表每行左侧小眼睛图标单击/双击切换显隐（双击绝不误弹改类窗，且正常完成绘制）
+        relabel_called: list[bool] = []
+        monkeypatch.setattr(tab, "_prompt_relabel_selected_box", lambda: relabel_called.append(True))
+        _click_eye(2)
         assert tab.canvas.is_box_visible(2) is False
+        assert tab.shape_list.item(2).data(_SHAPE_VISIBLE_ROLE) is False
         assert tab._hidden_box_order == [2]
         assert tab._dirty is False
-        tab.shape_list.item(0).setCheckState(Qt.CheckState.Unchecked)
-        qt_app.processEvents()
-        assert tab._hidden_box_order == [2, 0]
-        # 直接勾选恢复 #2 后，隐藏栈只剩 #0，按 U 精准恢复 #0
-        tab.shape_list.item(2).setCheckState(Qt.CheckState.Checked)
-        qt_app.processEvents()
-        assert tab.canvas.is_box_visible(2) is True
-        assert tab._hidden_box_order == [0]
-        QTest.keyClick(tab.canvas, Qt.Key.Key_U)
-        qt_app.processEvents()
-        assert all(tab.canvas.is_box_visible(i) for i in range(3))
+        # 离屏抓取渲染校验自定义小眼睛委托在睁眼/闭眼/选中态下均无绘制异常
+        rendered_pix = tab.shape_list.grab()
+        assert not rendered_pix.isNull() and rendered_pix.width() > 0
 
-        # 5) 逐框单显（Solo 巡检）：[ / ] 与 Tab 顺序巡检，Esc 还原进入前显隐态
-        tab.shape_list.item(2).setCheckState(Qt.CheckState.Unchecked)
+        # 双击小眼睛热区仅切换显隐，不弹出改类对话框
+        eye2_pos = tab.shape_list.eye_rect_for_row(2).center()
+        QTest.mouseDClick(tab.shape_list.viewport(), Qt.MouseButton.LeftButton, pos=eye2_pos)
         qt_app.processEvents()
+        assert relabel_called == []
+        assert tab.canvas.is_box_visible(2) is True
+        assert tab._hidden_box_order == []
+
+        # 4) 逐框单显（Solo 巡检）：[ / ] 与 Tab 顺序巡检，Esc 还原进入前显隐态
+        _click_eye(2)
         assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, True, False]
 
         tab.canvas.select_box(-1, emit_signal=True)
@@ -4283,7 +4354,6 @@ def test_workbench_sequential_visibility_stack_checkbox_and_solo_inspect(
         assert tab._solo_inspect_index == 1
         assert [tab.canvas.is_box_visible(i) for i in range(3)] == [False, True, False]
 
-        # 单显巡检下 Tab 同样步进到下一个框，[ 返回上一个框
         tab._cycle_selected_box(reverse=False)
         qt_app.processEvents()
         assert tab._solo_inspect_index == 2
@@ -4301,14 +4371,14 @@ def test_workbench_sequential_visibility_stack_checkbox_and_solo_inspect(
         assert tab.solo_inspect_btn.isChecked() is False
         assert [tab.canvas.is_box_visible(i) for i in range(3)] == [True, True, False]
 
-        # 6) 单显巡检中删除当前独显框自动续接下一框；Ctrl+H 直接退出单显并全显
+        # 5) 单显巡检中删除当前独显框自动续接下一框；Ctrl+H 直接退出单显并全显
         tab.solo_inspect_btn.click()
         qt_app.processEvents()
         assert tab._solo_inspect_index == 1
         tab._delete_selected_box()
         qt_app.processEvents()
         assert len(tab._doc.boxes) == 2
-        assert tab._solo_inspect_index == 1  # 原 #2 移位到索引 1 并继续独显
+        assert tab._solo_inspect_index == 1
         assert [tab.canvas.is_box_visible(i) for i in range(2)] == [False, True]
         QTest.keyClick(tab.canvas, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
         qt_app.processEvents()
@@ -4317,7 +4387,7 @@ def test_workbench_sequential_visibility_stack_checkbox_and_solo_inspect(
         tab._undo()
         tab._dirty = False
 
-        # 7) 切图自动重置单框隐藏栈与单显状态
+        # 6) 切图自动重置单框隐藏栈与单显状态
         tab.solo_inspect_btn.click()
         qt_app.processEvents()
         assert tab._solo_inspect_index is not None
