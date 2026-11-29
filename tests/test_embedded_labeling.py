@@ -4876,3 +4876,117 @@ def test_workbench_canvas_maximization_dockable_sidebar_and_focus_mode(
     finally:
         assert win2.labeling_tab.prepare_for_close() is True
         win2.close()
+
+
+def test_shape_list_selected_item_text_high_contrast(
+    qt_app: QApplication, tmp_path: Path
+) -> None:
+    """验证目标框列表选中项在浅灰底+白色 HighlightedText 调色板下仍保持高对比清晰文字。"""
+    from PyQt6.QtGui import QColor, QPalette
+
+    frames_dir = tmp_path / "frames_contrast"
+    img_path = frames_dir / "f01.jpg"
+    _write_sample_frame(img_path, size=(640, 480))
+    img_path.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "version": "2.5.4",
+                "flags": {},
+                "shapes": [
+                    {
+                        "label": "player",
+                        "points": [[40.0, 40.0], [160.0, 180.0]],
+                        "shape_type": "rectangle",
+                        "flags": {},
+                    },
+                    {
+                        "label": "monster",
+                        "points": [[220.0, 120.0], [340.0, 260.0]],
+                        "shape_type": "rectangle",
+                        "flags": {},
+                    },
+                ],
+                "imagePath": img_path.name,
+                "imageHeight": 480,
+                "imageWidth": 640,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    win = _make_window(tmp_path)
+    win.resize(1360, 820)
+    win.show()
+    try:
+        tab = win.labeling_tab
+        win.tabs.setCurrentWidget(tab)
+        tab.open_directory(frames_dir)
+        tab.activate_sidebar_tab("objects", expand=True, persist=False)
+        qt_app.processEvents()
+
+        # 刻意注入与 Win11 原生样式一致的陷阱调色板：浅灰选中底 + 纯白 HighlightedText
+        trap_pal = tab.shape_list.palette()
+        for grp in (
+            QPalette.ColorGroup.Active,
+            QPalette.ColorGroup.Inactive,
+            QPalette.ColorGroup.Disabled,
+        ):
+            trap_pal.setColor(grp, QPalette.ColorRole.Highlight, QColor("#f3f3f3"))
+            trap_pal.setColor(grp, QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+        tab.shape_list.setPalette(trap_pal)
+
+        def _measure_selected_row_text_contrast(row: int) -> tuple[int, int]:
+            """统计选中行文字区域的深色字形像素数与浅蓝底色像素数。"""
+            qt_app.processEvents()
+            vp = tab.shape_list.viewport()
+            img = vp.grab().toImage()
+            rect = tab.shape_list.visualItemRect(tab.shape_list.item(row))
+            assert rect.isValid() and rect.width() > 60 and rect.height() >= 24
+
+            x0 = rect.left() + tab.shape_list.EYE_GUTTER_WIDTH + 22
+            x1 = min(rect.right() - 6, img.width() - 1)
+            y0 = max(rect.top() + 3, 0)
+            y1 = min(rect.bottom() - 3, img.height() - 1)
+            dark_text_px = 0
+            light_blue_bg_px = 0
+            for y in range(y0, y1 + 1):
+                for x in range(x0, x1 + 1):
+                    c = img.pixelColor(x, y)
+                    lum = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+                    if lum < 140:
+                        dark_text_px += 1
+                    elif lum > 220 and c.blue() >= c.red() + 8:
+                        light_blue_bg_px += 1
+            return dark_text_px, light_blue_bg_px
+
+        # 1) 聚焦列表时的激活选中态：深蓝高对比文字 + 浅蓝圆角底色
+        tab.shape_list.setCurrentRow(0)
+        tab.shape_list.setFocus()
+        dark_active, bg_active = _measure_selected_row_text_contrast(0)
+        assert dark_active >= 40
+        assert bg_active >= 200
+
+        # 2) 焦点切回画布时的非激活选中态：文字仍清晰可读，绝不退化为白字白底
+        tab.canvas.setFocus()
+        dark_inactive, bg_inactive = _measure_selected_row_text_contrast(0)
+        assert dark_inactive >= 40
+        assert bg_inactive >= 200
+
+        # 3) 隐藏该目标框后仍保持选中：深灰文字在浅蓝底上同样清晰可读
+        tab._on_shape_eye_clicked(0)
+        tab.shape_list.setCurrentRow(0)
+        dark_hidden, bg_hidden = _measure_selected_row_text_contrast(0)
+        assert dark_hidden >= 40
+        assert bg_hidden >= 200
+
+        # 4) 小眼睛热区与色块/文本区域无重叠
+        item_rect = tab.shape_list.visualItemRect(tab.shape_list.item(0))
+        eye_rect = tab.shape_list.eye_rect_for_row(0)
+        assert eye_rect.left() == item_rect.left()
+        assert eye_rect.width() == tab.shape_list.EYE_GUTTER_WIDTH
+        assert eye_rect.right() < item_rect.left() + tab.shape_list.EYE_GUTTER_WIDTH + 2
+    finally:
+        win.labeling_tab._dirty = False
+        assert win.labeling_tab.prepare_for_close() is True
+        win.close()

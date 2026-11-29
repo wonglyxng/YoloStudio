@@ -496,7 +496,7 @@ def _draw_eye_icon(
 class _ShapeListItemDelegate(QStyledItemDelegate):
     """目标框列表自定义绘制委托：每行左侧固定绘制可点击矢量小眼睛，保留色块与文本显示。"""
 
-    EYE_GUTTER_WIDTH = 24
+    EYE_GUTTER_WIDTH = 26
 
     def sizeHint(  # type: ignore[override]
         self, option: QStyleOptionViewItem, index: QModelIndex
@@ -510,16 +510,36 @@ class _ShapeListItemDelegate(QStyledItemDelegate):
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
         widget = opt.widget
-        style = widget.style() if widget is not None else QApplication.style()
 
-        # 1) 仅使用空文本/空图标选项绘制整行原生选中与悬停背景，消除双层叠加伪影
-        bg_opt = QStyleOptionViewItem(opt)
-        bg_opt.text = ""
-        bg_opt.icon = QIcon()
-        bg_opt.features &= ~QStyleOptionViewItem.ViewItemFeature.HasDisplay
-        bg_opt.features &= ~QStyleOptionViewItem.ViewItemFeature.HasDecoration
-        if style is not None:
-            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, bg_opt, painter, widget)
+        is_selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        is_hovered = bool(opt.state & QStyle.StateFlag.State_MouseOver)
+        is_active = bool(opt.state & QStyle.StateFlag.State_Active)
+
+        # 1) 自绘高对比选中/悬停圆角底色与左侧蓝条，彻底规避 Win11 原生样式
+        #    「浅灰选中底 + 白色 HighlightedText」导致的选中文字隐身问题
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        row_rect = QRectF(opt.rect).adjusted(2.0, 1.0, -2.0, -1.0)
+        if is_selected:
+            bg_color = QColor("#ddf4ff") if is_active else QColor("#eaf5ff")
+            border_color = QColor("#80ccff") if is_active else QColor("#b6e3ff")
+            painter.setPen(QPen(border_color, 1.0))
+            painter.setBrush(bg_color)
+            painter.drawRoundedRect(row_rect, 4.0, 4.0)
+            bar_rect = QRectF(
+                row_rect.left() + 1.0,
+                row_rect.top() + 4.0,
+                2.5,
+                max(4.0, row_rect.height() - 8.0),
+            )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#0969da"))
+            painter.drawRoundedRect(bar_rect, 1.2, 1.2)
+        elif is_hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#f3f6f9"))
+            painter.drawRoundedRect(row_rect, 4.0, 4.0)
+        painter.restore()
 
         # 2) 左侧固定区域绘制小眼睛图标（睁眼=显示，斜杠闭眼=隐藏）
         vis_val = index.data(_SHAPE_VISIBLE_ROLE)
@@ -527,9 +547,9 @@ class _ShapeListItemDelegate(QStyledItemDelegate):
         is_low_conf = bool(index.data(_SHAPE_LOW_CONF_ROLE))
         eye_hovered = isinstance(widget, _ShapeListWidget) and widget.is_eye_hovered(index.row())
         eye_rect = QRectF(
-            float(opt.rect.left() + 2),
+            float(opt.rect.left() + 5),
             float(opt.rect.top()),
-            float(self.EYE_GUTTER_WIDTH - 2),
+            float(self.EYE_GUTTER_WIDTH - 5),
             float(opt.rect.height()),
         )
         _draw_eye_icon(
@@ -555,21 +575,23 @@ class _ShapeListItemDelegate(QStyledItemDelegate):
         text_rect = QRect(
             content_left,
             opt.rect.top(),
-            max(10, opt.rect.right() - content_left - 4),
+            max(10, opt.rect.right() - content_left - 6),
             opt.rect.height(),
         )
         painter.save()
-        painter.setFont(opt.font)
-        is_selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        text_font = QFont(opt.font)
+        if is_selected:
+            text_font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(text_font)
         cg = (
             QPalette.ColorGroup.Normal
             if bool(opt.state & QStyle.StateFlag.State_Enabled)
             else QPalette.ColorGroup.Disabled
         )
-        if cg == QPalette.ColorGroup.Normal and not bool(opt.state & QStyle.StateFlag.State_Active):
+        if cg == QPalette.ColorGroup.Normal and not is_active:
             cg = QPalette.ColorGroup.Inactive
         if is_selected:
-            text_color = opt.palette.color(cg, QPalette.ColorRole.HighlightedText)
+            text_color = QColor("#57606a") if not is_visible else QColor("#0550ae")
         else:
             fg = index.data(Qt.ItemDataRole.ForegroundRole)
             if isinstance(fg, QBrush):
