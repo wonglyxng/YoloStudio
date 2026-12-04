@@ -2,7 +2,8 @@
 
 职责：
     在离线 `offscreen` Qt 环境下系统性验证五个配置标签页的防呆交互逻辑：
-    1. 「1. 视频抽帧」：选 `png` 置灰 `JPG质量`、起止时间段非法拦截、去重 0 值提示与列表增删按钮空态保护；
+    1. 「1. 视频抽帧」：选 `png` 置灰 `JPG质量`、起止时间段非法拦截、去重 0 值提示、列表增删按钮空态保护
+       以及抽帧完成后多行中文状态摘要/警告不撑爆主窗口最小高度；
     2. 「3. 自动智能标注」：已有 `.json` + 本地 SAM 模式下动态展示 GPU 开关、运行中禁用历史报告加载、
        LLM 凭据/模型名/Base URL 前置校验（含本地/局域网地址豁免）与分流子目录开关联动按钮文案；
     3. 「4. 数据集准备」：`Train` 比例上限允许 `1.00` 且不再误报归一化提示；
@@ -24,7 +25,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pytest
-from PyQt6.QtCore import QCoreApplication, QSettings, Qt
+from PyQt6.QtCore import QCoreApplication, QSettings, QSize, Qt
+from PyQt6.QtGui import QColor, QPixmap
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QListWidgetItem, QMessageBox
 
@@ -44,6 +46,7 @@ from yolo_studio.gui.app_settings import (
     LEGACY_REVIEW_SETTINGS_KEY,
     AppSettingsStore,
 )
+from yolo_studio.gui.main_window import MainWindow
 from yolo_studio.gui.settings_dialog import (
     CUSTOM_PRESET_KEY,
     CUSTOM_PRESET_LABEL,
@@ -389,6 +392,101 @@ def test_extract_tab_multiselect_preview_overall_progress_and_completion_flow(
             tab.probe_worker.cancel()
             tab.probe_worker.wait(2000)
         tab.close()
+
+
+def test_extract_tab_finish_long_status_does_not_inflate_main_window(
+    qt_app: QApplication, tmp_path: Path
+) -> None:
+    """回归测试：抽帧完成后长中文状态摘要与多条警告不会撑爆主窗口最小高度，且状态文本不裁切并可自动回缩。"""
+    settings = QSettings(str(tmp_path / "extract_window_size.ini"), QSettings.Format.IniFormat)
+    win = MainWindow(workspace_root=tmp_path, lazy_init=True, settings=settings)
+    try:
+        win.resize(1380, 860)
+        win.show()
+        qt_app.processEvents()
+        qt_app.processEvents()
+
+        et = win.extract_tab
+        assert et.status_label.hasHeightForWidth() is False
+        assert et.status_box.hasHeightForWidth() is False
+
+        # 模拟抽帧期间写入高分辨率预览帧与进度文案
+        pix = QPixmap(1352, 788)
+        pix.fill(QColor("#336699"))
+        et.preview_label.set_preview_pixmap(pix)
+        et._on_progress(
+            ExtractionProgress(
+                video_index=1,
+                total_videos=1,
+                video_name="Record_2026_12_04_03_20_44_425.mp4",
+                current_frame=30000,
+                total_frames=63044,
+                saved_total=700,
+                skipped_similar=50,
+            )
+        )
+        qt_app.processEvents()
+        qt_app.processEvents()
+        assert win.size() == QSize(1380, 860)
+
+        # 抽帧正常完成：长中文摘要 + 引导语不应将 status_box.sizeHint 或主窗口最小高度撑爆
+        out_dir = tmp_path / "raw_frames"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        et._on_finished(
+            ExtractionResult(
+                output_dir=out_dir,
+                videos_processed=1,
+                frames_saved=1500,
+                frames_skipped_similar=100,
+            )
+        )
+        qt_app.processEvents()
+        qt_app.processEvents()
+
+        assert win.size() == QSize(1380, 860)
+        assert win.minimumSizeHint().height() <= 860
+        assert et.status_box.sizeHint().height() < 160
+        assert et.status_label.height() >= et.status_label.heightForWidth(et.status_label.width())
+
+        # 左右两侧底部区域（操作按钮与统计卡片）均应完整位于主窗口可见区域内，不被顶出底部
+        win_bottom = win.rect().bottom()
+        for bottom_widget in (et.send_next_btn, et.status_box, et._card_output):
+            mapped_bottom = bottom_widget.mapTo(win, bottom_widget.rect().bottomLeft()).y()
+            assert mapped_bottom <= win_bottom
+
+        normal_status_h = et.status_label.height()
+
+        # 含多条警告信息时：状态标签应增高以完整展示全部警告，同时仍不撑大主窗口
+        et._on_finished(
+            ExtractionResult(
+                output_dir=out_dir,
+                videos_processed=3,
+                frames_saved=1500,
+                frames_skipped_similar=100,
+                errors=[
+                    "video_01.mp4: 尾部 2 帧解码失败，已跳过",
+                    "video_02.mp4: 文件末尾时间戳异常，已回退按帧号抽帧",
+                    "video_03.mp4: 部分区域色彩空间转换告警",
+                ],
+            )
+        )
+        qt_app.processEvents()
+        qt_app.processEvents()
+
+        warn_status_h = et.status_label.height()
+        assert warn_status_h > normal_status_h
+        assert warn_status_h >= et.status_label.heightForWidth(et.status_label.width())
+        assert win.size() == QSize(1380, 860)
+        assert win.minimumSizeHint().height() <= 860
+
+        # 清空列表恢复短提示后，状态标签高度应自动回缩
+        et._on_clear_videos()
+        qt_app.processEvents()
+        qt_app.processEvents()
+        assert et.status_label.height() < warn_status_h
+        assert win.size() == QSize(1380, 860)
+    finally:
+        win.close()
 
 
 def test_review_tab_sam_device_visibility_precheck_and_busy_report_lock(

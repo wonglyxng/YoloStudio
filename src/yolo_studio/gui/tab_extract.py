@@ -431,7 +431,17 @@ class _VideoPreviewCanvas(QLabel):
 
 
 class _WrappingLabel(QLabel):
-    """按实际宽度重算折行高度的标签，确保嵌套布局中多行状态与预览提示不被上下裁切。"""
+    """按实际宽度重算折行高度的标签，确保嵌套布局中多行状态与预览提示不被上下裁切。
+
+    设计原因：
+        水平尺寸策略设为 `Ignored` 以防长文本撑宽所在分栏；若保留 `QLabel` 默认的
+        `hasHeightForWidth() == True`，当本控件独占一个外层容器布局时，Qt 会按容器的
+        最小推荐宽度（仅含内边距、扣除后宽度为 0）调用 `heightForWidth(0)`，将中文长文案
+        按单字竖排估算成数百像素虚高，进而把主窗口最小高度撑爆。
+        本控件覆写 `hasHeightForWidth()` 返回 `False`（同时保留父类 `heightForWidth(w)`
+        供外部查询），统一由 `_sync_wrapped_height()` 在 `setText` / `resizeEvent` /
+        `showEvent` / `changeEvent` 中按真实可用宽度计算并同步高度提示。
+    """
 
     def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
         super().__init__("", parent)
@@ -442,6 +452,9 @@ class _WrappingLabel(QLabel):
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
         if text:
             self.setText(text)
+
+    def hasHeightForWidth(self) -> bool:  # type: ignore[override]
+        return False
 
     def minimumSizeHint(self) -> QSize:  # type: ignore[override]
         return QSize(80, max(self._last_height_hint, 20))
@@ -481,7 +494,10 @@ class _WrappingLabel(QLabel):
                 text,
             )
             qt_needed = super().heightForWidth(avail_w)
-            needed = max(qt_needed, fm_rect.height(), super().sizeHint().height())
+            needed = max(qt_needed, fm_rect.height())
+            # 仅在按当前宽度测算均无效时才回退到父类 sizeHint，避免窄默认宽估算虚高
+            if needed <= 0:
+                needed = super().sizeHint().height()
             target_h = max(20, needed + 6)
             if target_h != self._last_height_hint:
                 self._last_height_hint = target_h
@@ -922,11 +938,13 @@ class ExtractTab(QWidget):
         progress_row.addWidget(self.progress_text_label)
         preview_layout.addLayout(progress_row)
 
-        # 状态提示条（使用 #extractStatusBox 限定选择器，避免子 QLabel 继承产生双边框）
+        # 状态提示条（使用 #extractStatusBox 限定选择器，避免子 QLabel 继承产生双边框；
+        # 垂直策略采用 Preferred 而非 Minimum，避免任何情况下把 sizeHint 锁死成主窗口最小高度，
+        # 下限仍由 status_label 按实际宽度同步的 minimumSizeHint 保证不裁切多行文本）
         status_box = QWidget()
         status_box.setObjectName("extractStatusBox")
         status_box.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        status_box.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        status_box.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         status_box.setStyleSheet(
             "#extractStatusBox {"
             "  background-color: #f6f8fa;"
@@ -938,6 +956,7 @@ class ExtractTab(QWidget):
         status_box_layout.setContentsMargins(10, 7, 10, 7)
         self.status_label = _WrappingLabel()
         status_box_layout.addWidget(self.status_label)
+        self.status_box = status_box
         preview_layout.addWidget(status_box)
 
         # 2×2 任务预估 / 实时监控卡片
