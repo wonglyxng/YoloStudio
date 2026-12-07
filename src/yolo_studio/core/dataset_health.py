@@ -58,13 +58,20 @@ _SEVERITY_RANK: dict[HealthIssueKind, int] = {
 
 @dataclass(frozen=True)
 class HealthIssue:
-    """单条可一键跳转定位的标注健康异常记录。"""
+    """单条可一键跳转定位的标注健康异常记录。
+
+    字段说明：
+        - `box_index`：关联的目标框 0-based 索引；整图级异常（损坏 JSON、待确认问题）为 `None`。
+        - `related_box_index`：成对异常（如 `DUPLICATE_BOX` 高度重合框）对应的另一个框 0-based 索引，
+          单框或整图异常时为 `None`。
+    """
 
     kind: HealthIssueKind
     image_path: Path
     box_index: int | None
     label: str
     summary: str
+    related_box_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -285,6 +292,7 @@ def analyze_dataset_health(
                             box_index=idx_b,
                             label=box_b.label,
                             summary=f"框 #{idx_a + 1} 与 #{idx_b + 1} 高度重合（IoU={iou:.2f}）",
+                            related_box_index=idx_a,
                         )
                     )
 

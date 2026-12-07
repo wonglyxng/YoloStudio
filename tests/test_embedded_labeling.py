@@ -5086,3 +5086,297 @@ def test_selected_box_outer_only_rim_four_corner_handles_and_direct_edge_resize(
         assert canvas._hit_test_handle(QPointF(258.0, 180.0)) is None
     finally:
         canvas.close()
+
+
+def test_workbench_header_path_bar_scoped_health_audit_and_llm_autofix(
+    qt_app: QApplication, tmp_path: Path
+) -> None:
+    """验证右上角两行路径布局、体检/反查三档范围切换，以及体检与反查的 LLM 自动解决与撤回闭环。"""
+    import time
+
+    from yolo_studio.core.label_auditor import PredictedBox
+    from yolo_studio.core.mllm_reviewer import BoxDecision, MllmReviewResponse
+    from yolo_studio.gui.label_audit_dialog import LabelAuditDialog
+
+    frames_dir = tmp_path / "map_frames"
+    f0 = frames_dir / "alpha_000.jpg"
+    f1 = frames_dir / "alpha_001.jpg"
+    f2 = frames_dir / "beta_002.jpg"
+    for p in (f0, f1, f2):
+        _write_sample_frame(p, (400, 300))
+
+    def _save_gt(img_p: Path, boxes: list[tuple[str, float, float, float, float]]) -> None:
+        img_p.with_suffix(".json").write_text(
+            json.dumps(
+                {
+                    "version": "2.5.4",
+                    "flags": {},
+                    "shapes": [
+                        {
+                            "label": lbl,
+                            "points": [[x1, y1], [x2, y2]],
+                            "group_id": None,
+                            "description": "",
+                            "shape_type": "rectangle",
+                            "flags": {},
+                        }
+                        for lbl, x1, y1, x2, y2 in boxes
+                    ],
+                    "imagePath": img_p.name,
+                    "imageHeight": 300,
+                    "imageWidth": 400,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+    # f0: 正常 1 框；f1: 1 正常框 + 1 过小误触框；f2: 1 高度重合框对
+    _save_gt(f0, [("player", 20.0, 20.0, 120.0, 120.0)])
+    _save_gt(
+        f1,
+        [
+            ("player", 30.0, 30.0, 130.0, 130.0),
+            ("monster", 200.0, 50.0, 206.0, 56.0),  # 过小框
+        ],
+    )
+    _save_gt(
+        f2,
+        [
+            ("player", 40.0, 40.0, 140.0, 140.0),
+            ("player", 42.0, 42.0, 140.0, 140.0),  # 高度重合重复框
+        ],
+    )
+
+    class _FakeLlmClient:
+        def review_image(self, overview_jpeg, crops, system_prompt, user_prompt):
+            if "[tiny_box]" in user_prompt:
+                return MllmReviewResponse(
+                    box_reviews=[BoxDecision(box_id=0, action="delete", reason="误触过小框")]
+                )
+            if "duplicate bounding boxes" in user_prompt:
+                return MllmReviewResponse(
+                    box_reviews=[
+                        BoxDecision(box_id=0, action="keep", reason="保留框 0"),
+                        BoxDecision(box_id=1, action="delete", reason="删除重复框 1"),
+                    ]
+                )
+            if "[wrong_label]" in user_prompt:
+                return MllmReviewResponse(
+                    box_reviews=[
+                        BoxDecision(box_id=0, action="relabel", new_label="monster", reason="改类为 monster")
+                    ]
+                )
+            if "proposed label='loot'" in user_prompt:
+                return MllmReviewResponse(
+                    box_reviews=[BoxDecision(box_id=0, action="keep", reason="确认漏标掉落物")]
+                )
+            return MllmReviewResponse(
+                box_reviews=[BoxDecision(box_id=0, action="keep", reason="维持原框")]
+            )
+
+    def _wait_thread(worker, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while worker is not None and worker.isRunning() and time.monotonic() < deadline:
+            qt_app.processEvents()
+            time.sleep(0.015)
+        qt_app.processEvents()
+
+    win = _make_window(tmp_path)
+    win.show()
+    QTest.qWaitForWindowExposed(win)
+    qt_app.processEvents()
+    try:
+        tab = win.labeling_tab
+        tab._llm_fix_client_override = _FakeLlmClient()
+        win.tabs.setCurrentWidget(tab)
+        assert tab.open_directory(frames_dir) is True
+        qt_app.processEvents()
+
+        # 1) 验证右上角独立路径栏与紧凑显示文本（目录名 / 文件名）+ 完整路径保留在 full_text/toolTip
+        tab.activate_sidebar_tab("files", expand=True, persist=False)
+        qt_app.processEvents()
+        assert tab.path_bar_frame.isVisible() is True
+        assert tab.status_label._display_text == f"map_frames / {f0.name}"
+        assert "map_frame" in tab.status_label.text() and f0.name[-6:] in tab.status_label.text()
+        assert str(f0.resolve()) in tab.status_label.full_text()
+        assert str(frames_dir.resolve()) in tab.status_label.toolTip()
+
+        # 2) 验证健康体检三档范围（目录全部 3 张 / 当前筛选 alpha 2 张 / 仅当前图 f1 1 张）
+        tab.file_search.setText("alpha")
+        qt_app.processEvents()
+        assert [p.name for p in tab._filtered_images] == [f0.name, f1.name]
+        tab.open_next_image()
+        qt_app.processEvents()
+        assert tab.current_image_path() == f1.resolve()
+
+        hdlg = tab.open_dataset_health_dialog(scope="current")
+        assert hdlg is not None
+        qt_app.processEvents()
+        assert hdlg.current_scope() == "current"
+        assert hdlg.report().total_images == 1
+        assert len(hdlg.report().issues) == 1  # f1 仅含 1 个过小框
+
+        # 切到「当前筛选结果」(2 张：f0 + f1)
+        idx_filtered = hdlg.scope_combo.findData("filtered")
+        assert idx_filtered >= 0
+        hdlg.scope_combo.setCurrentIndex(idx_filtered)
+        qt_app.processEvents()
+        assert hdlg.report().total_images == 2
+        assert len(hdlg.report().issues) == 1
+
+        # 切到「当前目录全部」(3 张：f0 + f1 + f2)
+        idx_all = hdlg.scope_combo.findData("all")
+        hdlg.scope_combo.setCurrentIndex(idx_all)
+        qt_app.processEvents()
+        assert hdlg.report().total_images == 3
+        assert len(hdlg.report().issues) == 2  # f1 过小框 + f2 重合框
+
+        # 在体检面板一键「LLM 自动修复当前列表」：自动修掉 f1 过小框和 f2 重合框、自动重扫清零、同步当前画布
+        assert hdlg.start_llm_fix(list(hdlg._visible_issues), confirm_large_batch=False) is True
+        _wait_thread(hdlg.llm_fix_worker)
+        assert hdlg.last_llm_fix_result is not None
+        assert hdlg.last_llm_fix_result.deleted_boxes == 2
+        assert hdlg.last_llm_fix_result.backup_dir is not None
+        assert len(hdlg.report().issues) == 0
+        assert tab._doc is not None and len(tab._doc.boxes) == 1  # f1 画布已同步剩 1 框
+        hdlg.close()
+
+        # 3) 验证模型反查弹窗的三档范围切换（仅扫描选中范围）与弹窗内 LLM 自动解决
+        preds_map = {
+            f0.name: [
+                PredictedBox("monster", 22.0, 22.0, 118.0, 118.0, 0.91),  # 错类
+                PredictedBox("loot", 240.0, 140.0, 340.0, 230.0, 0.93),   # 漏标
+            ],
+            f1.name: [PredictedBox("player", 32.0, 32.0, 128.0, 128.0, 0.95)],
+            f2.name: [PredictedBox("monster", 42.0, 42.0, 138.0, 138.0, 0.90)],
+        }
+        scanned_names: list[str] = []
+
+        def _fake_pred(img_path: Path):
+            scanned_names.append(img_path.name)
+            return preds_map[img_path.name], ["player", "monster", "loot"]
+
+        # 切回 f0 并保持筛选 alpha (f0, f1)
+        tab.open_prev_image()
+        qt_app.processEvents()
+        assert tab.current_image_path() == f0.resolve()
+
+        adlg = LabelAuditDialog(
+            list(tab._all_images),
+            tmp_path,
+            filtered_images=list(tab._filtered_images),
+            current_image=tab.current_image_path(),
+            initial_scope="current",
+            device="cpu",
+            gpu_guard=win.gpu_guard,
+            predictor_override=_fake_pred,
+            llm_fix_context_provider=lambda: tab._build_autofix_llm_context(include_current_doc=True),
+            parent=tab,
+        )
+        try:
+            assert adlg.selected_scope() == "current"
+            assert [p.name for p in adlg.selected_images()] == [f0.name]
+            adlg._on_start()
+            _wait_thread(adlg.worker)
+            assert scanned_names == [f0.name]  # 仅扫描了当前图 f0
+            assert adlg.audit_result is not None
+            assert adlg.audit_result.flagged_images == 1
+            assert adlg.llm_fix_btn.isEnabled() is True
+            single_audit_res = adlg.audit_result
+        finally:
+            adlg.close()
+
+        # 4) 将 f0 单图反查结果送入工作台，点击画布顶部横幅「LLM 解决此图」，并验证 Ctrl+Z 一步撤回
+        tab.apply_audit_result(single_audit_res)
+        qt_app.processEvents()
+        assert tab.audit_banner.isVisible() is True
+        assert tab.audit_llm_fix_img_btn.isVisible() is True
+        assert tab.audit_llm_fix_img_btn.isEnabled() is True
+        assert [b.label for b in tab._doc.boxes] == ["player"]
+
+        tab.audit_llm_fix_img_btn.click()
+        _wait_thread(tab.audit_llm_worker)
+        assert [b.label for b in tab._doc.boxes] == ["monster", "loot"]
+        assert tab.audit_banner.isVisible() is False
+
+        # Ctrl+Z 一键撤回恢复原 player 单框
+        tab._undo()
+        qt_app.processEvents()
+        assert [b.label for b in tab._doc.boxes] == ["player"]
+
+        # 5) 验证「当前筛选结果」范围反查（只扫 alpha 的 2 张 f0+f1，不扫 beta f2）+ 汇总条「LLM 解决」批量落盘
+        tab.save_current_annotation(force=True)
+        tab.clear_audit_result(refresh_list=True)
+        tab.file_search.setText("alpha")
+        qt_app.processEvents()
+        scanned_names.clear()
+        adlg_filtered = LabelAuditDialog(
+            list(tab._all_images),
+            tmp_path,
+            filtered_images=list(tab._filtered_images),
+            current_image=tab.current_image_path(),
+            initial_scope="filtered",
+            device="cpu",
+            gpu_guard=win.gpu_guard,
+            predictor_override=_fake_pred,
+            llm_fix_context_provider=lambda: tab._build_autofix_llm_context(include_current_doc=True),
+            parent=tab,
+        )
+        try:
+            assert adlg_filtered.selected_scope() == "filtered"
+            adlg_filtered._on_start()
+            _wait_thread(adlg_filtered.worker)
+            assert scanned_names == [f0.name, f1.name]
+            assert adlg_filtered.audit_result is not None
+            assert adlg_filtered.audit_result.flagged_images == 1
+            filtered_audit_res = adlg_filtered.audit_result
+        finally:
+            adlg_filtered.close()
+
+        tab.apply_audit_result(filtered_audit_res)
+        qt_app.processEvents()
+        assert tab.audit_llm_fix_all_btn.isVisible() is True
+        tab.audit_llm_fix_all_btn.click()
+        _wait_thread(tab.audit_llm_worker)
+        assert [b.label for b in tab._doc.boxes] == ["monster", "loot"]
+        assert tab.audit_llm_fix_all_btn.isVisible() is False
+
+        # 6) 验证反查弹窗内直接点击「LLM 自动解决」：自动备份写盘、清空弹窗内已解决异常并通过信号同步工作台
+        tab.clear_audit_result(refresh_list=True)
+        tab.file_search.clear()
+        qt_app.processEvents()
+        adlg_direct = LabelAuditDialog(
+            list(tab._all_images),
+            tmp_path,
+            filtered_images=list(tab._filtered_images),
+            current_image=f2,
+            initial_scope="current",
+            device="cpu",
+            gpu_guard=win.gpu_guard,
+            predictor_override=_fake_pred,
+            llm_fix_context_provider=lambda: tab._build_autofix_llm_context(include_current_doc=True),
+            parent=tab,
+        )
+        applied_events: list[object] = []
+        adlg_direct.llm_fix_applied.connect(
+            lambda res: (applied_events.append(res), tab._on_external_autofix_applied(res, from_audit=True))
+        )
+        try:
+            adlg_direct._on_start()
+            _wait_thread(adlg_direct.worker)
+            assert adlg_direct.audit_result is not None
+            assert adlg_direct.audit_result.flagged_images == 1
+            assert adlg_direct.start_llm_fix(confirm_large_batch=False) is True
+            _wait_thread(adlg_direct.llm_fix_worker)
+            assert adlg_direct.llm_fix_result is not None
+            assert adlg_direct.llm_fix_result.relabeled_boxes == 1
+            assert len(applied_events) == 1
+            assert adlg_direct.audit_result.flagged_images == 0
+            f2_saved = json.loads(f2.with_suffix(".json").read_text(encoding="utf-8"))
+            assert [s["label"] for s in f2_saved["shapes"]] == ["monster"]
+        finally:
+            adlg_direct.close()
+    finally:
+        assert win.labeling_tab.prepare_for_close() is True
+        win.close()

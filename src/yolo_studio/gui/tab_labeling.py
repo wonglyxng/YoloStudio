@@ -123,6 +123,10 @@ from yolo_studio.core.label_batch_ops import (
     scan_label_usage,
 )
 from yolo_studio.core.dataset_health import DatasetHealthReport, analyze_dataset_health
+from yolo_studio.core.issue_autofixer import (
+    BatchAutoFixResult,
+    autofix_audit_reports_with_mllm,
+)
 from yolo_studio.core.label_auditor import (
     AuditIssueKind,
     ImageAuditReport,
@@ -205,6 +209,7 @@ class _ElidedStatusLabel(QLabel):
     ) -> None:
         super().__init__(parent)
         self._full_text = ""
+        self._display_text = ""
         self._fixed_min_w = max(0, int(min_width))
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.setMinimumWidth(self._fixed_min_w)
@@ -223,7 +228,21 @@ class _ElidedStatusLabel(QLabel):
 
     def setText(self, text: str) -> None:  # type: ignore[override]
         self._full_text = text or ""
+        self._display_text = self._full_text
         self.setToolTip(self._full_text)
+        self._apply_elided_text()
+
+    def set_display_and_full_text(
+        self,
+        display_text: str,
+        full_text: str,
+        *,
+        tooltip: str | None = None,
+    ) -> None:
+        """分别设置窄宽度展示文案与完整路径原文，完整信息始终保留在 `full_text()` 与 `toolTip()`。"""
+        self._full_text = full_text or ""
+        self._display_text = display_text or self._full_text
+        self.setToolTip(tooltip if tooltip is not None else self._full_text)
         self._apply_elided_text()
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
@@ -233,7 +252,7 @@ class _ElidedStatusLabel(QLabel):
     def _apply_elided_text(self) -> None:
         avail = max(40, self.contentsRect().width() - 4)
         elided = self.fontMetrics().elidedText(
-            self._full_text, Qt.TextElideMode.ElideMiddle, avail
+            self._display_text, Qt.TextElideMode.ElideMiddle, avail
         )
         super().setText(elided)
 
@@ -1239,6 +1258,65 @@ class _SingleBoxLlmFixWorker(QThread):
                 _close_client_safely(client)
 
 
+class _WorkbenchAuditLlmFixWorker(QThread):
+    """在工作台后台调用多模态 LLM 自动解决单张或整批模型反查异常图。"""
+
+    progress = Signal(int, int, str)
+    finished_result = Signal(object, bool)  # (BatchAutoFixResult, single_image_mode)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        reports: list[ImageAuditReport],
+        review_config: Any,
+        allowed_classes: list[str],
+        *,
+        workspace_root: Path | None = None,
+        save_to_disk: bool = True,
+        single_image_mode: bool = False,
+        doc_override_map: dict[Path, ImageAnnotationDoc] | None = None,
+        client_override: Any | None = None,
+    ) -> None:
+        super().__init__()
+        self._reports = list(reports)
+        self._review_config = review_config
+        self._allowed_classes = list(allowed_classes)
+        self._workspace_root = workspace_root
+        self._save_to_disk = bool(save_to_disk)
+        self._single_image_mode = bool(single_image_mode)
+        self._doc_override_map = doc_override_map
+        self._client_override = client_override
+        self._cancel_event = Event()
+
+    def cancel(self) -> None:
+        """置位取消标志以安全停止后续图片的 LLM 自动解决（可重复调用）。"""
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            result = autofix_audit_reports_with_mllm(
+                self._reports,
+                self._review_config,
+                allowed_classes=self._allowed_classes,
+                workspace_root=self._workspace_root,
+                save_to_disk=self._save_to_disk,
+                doc_override_map=self._doc_override_map,
+                client_override=self._client_override,
+                progress_callback=lambda cur, total, p: self.progress.emit(cur, total, p.name),
+                cancel_event=self._cancel_event,
+            )
+            self.finished_result.emit(result, self._single_image_mode)
+        except Exception as exc:
+            if not self._cancel_event.is_set():
+                try:
+                    from yolo_studio.core.mllm_reviewer import _format_exception_detail
+
+                    detail = _format_exception_detail(exc)
+                except Exception:
+                    detail = str(exc)
+                self.failed.emit(f"LLM 自动解决反查异常失败：{detail}")
+
+
 class LabelingStudioTab(QWidget):
     """原生 PyQt6 轻量标注与复核工作台标签页（标签页 2）。
 
@@ -1315,6 +1393,7 @@ class LabelingStudioTab(QWidget):
         self.sam_precompute_worker: _SamPrecomputeWorker | None = None
         self.sam_hover_worker: _SamHoverPreviewWorker | None = None
         self.llm_fix_worker: _SingleBoxLlmFixWorker | None = None
+        self.audit_llm_worker: _WorkbenchAuditLlmFixWorker | None = None
         self._sam_refiner_cache: dict[tuple[str, str], Any] = {}
         self._sam_refiner_lock = Lock()
         self._sam_bgr_cache: OrderedDict[str, Any] = OrderedDict()
@@ -1644,6 +1723,14 @@ class LabelingStudioTab(QWidget):
         self.audit_overlay_chk.setChecked(True)
         self.audit_overlay_chk.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.audit_overlay_chk.setStyleSheet("font-size: 12px; color: #581c87;")
+        self.audit_llm_fix_img_btn = QPushButton("LLM 解决此图")
+        self.audit_llm_fix_img_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.audit_llm_fix_img_btn.setToolTip(
+            "使用全局配置的 AI 大模型核验并自动解决当前图的所有反查异常（支持 Ctrl+Z 一步撤回）"
+        )
+        self.audit_llm_fix_img_btn.setStyleSheet(
+            "padding: 2px 8px; font-size: 12px; color: #581c87; border-color: #c084fc; background-color: #f3e8ff; font-weight: 500;"
+        )
         self.audit_accept_missing_btn = QPushButton("采纳漏标")
         self.audit_accept_missing_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.audit_accept_missing_btn.setStyleSheet("padding: 2px 8px; font-size: 12px;")
@@ -1652,6 +1739,7 @@ class LabelingStudioTab(QWidget):
         self.audit_dismiss_img_btn.setStyleSheet("padding: 2px 8px; font-size: 12px;")
         audit_b_lay.addWidget(self.audit_banner_label, 1)
         audit_b_lay.addWidget(self.audit_overlay_chk)
+        audit_b_lay.addWidget(self.audit_llm_fix_img_btn)
         audit_b_lay.addWidget(self.audit_accept_missing_btn)
         audit_b_lay.addWidget(self.audit_dismiss_img_btn)
         self.audit_banner.setVisible(False)
@@ -2197,33 +2285,47 @@ class LabelingStudioTab(QWidget):
         file_lay.setSpacing(4)
 
         file_hdr = QHBoxLayout()
-        file_hdr.setSpacing(3)
+        file_hdr.setSpacing(4)
         file_title = QLabel("图片列表")
         file_title.setStyleSheet("font-weight: 600; color: #24292f;")
-        self.status_label = _ElidedStatusLabel("未打开目录")
-        self.status_label.setStyleSheet("border: none; color: #57606a; font-size: 11px;")
         self.health_check_btn = QPushButton("体检")
         self.health_check_btn.setToolTip(
-            "数据集标注健康体检：纯离线扫描当前目录全部标注（类别不平衡、过小框、极端长宽比、重复框与待确认问题），点击一键跳转修复"
+            "数据集标注健康体检（左键打开，右键快速选范围：目录全部 / 当前筛选 / 仅当前图；支持 LLM 自动修复）"
         )
         self.health_check_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.health_check_btn.setStyleSheet("padding: 2px 5px; font-size: 11px;")
+        self.health_check_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.health_check_btn.setStyleSheet("padding: 2px 7px; font-size: 11px;")
         self.audit_btn = QPushButton("反查")
         self.audit_btn.setToolTip(
-            "模型反查：使用已训练的 YOLO .pt 权重扫描当前标注目录，按异常严重度置顶疑似漏标、错类、误标与偏移框"
+            "模型反查（左键打开，右键快速选范围：目录全部 / 当前筛选 / 仅当前图；支持 LLM 自动解决异常）"
         )
         self.audit_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.audit_btn.setStyleSheet("padding: 2px 5px; font-size: 11px;")
+        self.audit_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.audit_btn.setStyleSheet("padding: 2px 7px; font-size: 11px;")
         self.refresh_btn = QPushButton("刷新")
         self.refresh_btn.setToolTip("重新扫描当前目录中的图片与 .json 标注状态")
         self.refresh_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.refresh_btn.setStyleSheet("padding: 2px 5px; font-size: 11px;")
+        self.refresh_btn.setStyleSheet("padding: 2px 7px; font-size: 11px;")
         file_hdr.addWidget(file_title)
-        file_hdr.addWidget(self.status_label, 1)
+        file_hdr.addStretch(1)
         file_hdr.addWidget(self.health_check_btn)
         file_hdr.addWidget(self.audit_btn)
         file_hdr.addWidget(self.refresh_btn)
         file_lay.addLayout(file_hdr)
+
+        # 独立当前目录/文件路径信息条：独占整行展示「目录名 / 当前文件名」，避免与上方工具按钮互相挤压
+        self.path_bar_frame = QFrame()
+        self.path_bar_frame.setObjectName("workbenchPathBar")
+        self.path_bar_frame.setStyleSheet(
+            "QFrame#workbenchPathBar { background-color: #f6f8fa; border: 1px solid #e1e4e8; border-radius: 4px; }"
+            "QFrame#workbenchPathBar QLabel { border: none; background: transparent; color: #57606a; font-size: 11px; }"
+        )
+        path_bar_lay = QHBoxLayout(self.path_bar_frame)
+        path_bar_lay.setContentsMargins(6, 2, 6, 2)
+        path_bar_lay.setSpacing(4)
+        self.status_label = _ElidedStatusLabel("未打开目录")
+        path_bar_lay.addWidget(self.status_label, 1)
+        file_lay.addWidget(self.path_bar_frame)
 
         self.audit_summary_bar = QFrame()
         self.audit_summary_bar.setStyleSheet(
@@ -2234,10 +2336,19 @@ class LabelingStudioTab(QWidget):
         as_lay.setSpacing(4)
         self.audit_summary_label = _ElidedStatusLabel("", min_width=40)
         self.audit_summary_label.setStyleSheet("border: none; color: #6b21a8; font-size: 11px; font-weight: 500;")
+        self.audit_llm_fix_all_btn = QPushButton("LLM 解决")
+        self.audit_llm_fix_all_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.audit_llm_fix_all_btn.setToolTip(
+            "使用全局配置的 AI 大模型批量核验并自动解决当前剩余全部反查异常图（改写前自动备份原 .json）"
+        )
+        self.audit_llm_fix_all_btn.setStyleSheet(
+            "padding: 1px 6px; font-size: 11px; color: #581c87; border-color: #c084fc; background-color: #f3e8ff; font-weight: 500;"
+        )
         self.clear_audit_btn = QPushButton("清除反查")
         self.clear_audit_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.clear_audit_btn.setStyleSheet("padding: 1px 6px; font-size: 11px;")
         as_lay.addWidget(self.audit_summary_label, 1)
+        as_lay.addWidget(self.audit_llm_fix_all_btn)
         as_lay.addWidget(self.clear_audit_btn)
         self.audit_summary_bar.setVisible(False)
         file_lay.addWidget(self.audit_summary_bar)
@@ -2481,9 +2592,12 @@ class LabelingStudioTab(QWidget):
         # 事件信号连接
         self.open_dir_btn.clicked.connect(self._on_pick_and_open_dir)
         self.load_classes_btn.clicked.connect(self._on_pick_and_load_classes)
-        self.audit_btn.clicked.connect(self._on_open_label_audit_dialog)
+        self.audit_btn.clicked.connect(lambda _c=False: self._on_open_label_audit_dialog())
+        self.audit_btn.customContextMenuRequested.connect(self._on_audit_btn_context_menu)
+        self.audit_llm_fix_all_btn.clicked.connect(self._on_audit_llm_fix_all_clicked)
         self.clear_audit_btn.clicked.connect(lambda: self.clear_audit_result(refresh_list=True))
         self.audit_overlay_chk.toggled.connect(self.canvas.set_audit_overlays_visible)
+        self.audit_llm_fix_img_btn.clicked.connect(self._on_audit_llm_fix_current_image_clicked)
         self.audit_accept_missing_btn.clicked.connect(self._accept_audit_missing_boxes)
         self.audit_dismiss_img_btn.clicked.connect(self._dismiss_current_image_audit)
         self.refresh_btn.clicked.connect(self._on_refresh_dir)
@@ -2543,7 +2657,8 @@ class LabelingStudioTab(QWidget):
         self.clear_hint_btn.clicked.connect(self._clear_missing_hint)
         self.edit_issue_btn.clicked.connect(self._prompt_issue_note)
         self.next_issue_banner_btn.clicked.connect(self.open_next_issue_image)
-        self.health_check_btn.clicked.connect(self.open_dataset_health_dialog)
+        self.health_check_btn.clicked.connect(lambda _c=False: self.open_dataset_health_dialog())
+        self.health_check_btn.customContextMenuRequested.connect(self._on_health_btn_context_menu)
         self.sam_refine_btn.clicked.connect(self._on_sam_refine_clicked)
         self.llm_fix_btn.clicked.connect(self._on_llm_fix_box_clicked)
         self.keep_view_chk.toggled.connect(self._on_keep_view_toggled)
@@ -3338,7 +3453,9 @@ class LabelingStudioTab(QWidget):
         )
         self.canvas.viewport().update()
         if self._health_dialog is not None and self._health_dialog.isVisible():
-            self._health_dialog.update_report(self._build_dataset_health_report())
+            scope = self._health_dialog.current_scope()
+            self._health_dialog.sync_scope_options(initial_scope=scope, trigger_rescan=False)
+            self._health_dialog.update_report(self._build_dataset_health_report(scope))
 
     def _on_general_settings_changed(self) -> None:
         self.apply_general_preferences(self.settings_store.preferences)
@@ -3446,6 +3563,8 @@ class LabelingStudioTab(QWidget):
 
         # 已通过未保存保护校验，清空旧文档引用，确保刷新同目录同单图时强制重读磁盘最新 .json
         if self._current_dir != target_dir:
+            if self.audit_llm_worker is not None and self.audit_llm_worker.isRunning():
+                self.audit_llm_worker.cancel()
             self._pixmap_cache.clear()
             self._hidden_classes.clear()
             self._hidden_classes_order.clear()
@@ -3522,7 +3641,11 @@ class LabelingStudioTab(QWidget):
             self._refresh_review_banner()
             self._refresh_footer_and_title()
             self._refresh_action_states()
-            self.status_label.setText(f"当前目录无图片：{target_dir}")
+            self.status_label.set_display_and_full_text(
+                f"无图片：{target_dir.name or str(target_dir)}",
+                f"当前目录无图片：{target_dir}",
+                tooltip=f"当前目录无图片：{target_dir}",
+            )
             return True
 
         target_img = images[0]
@@ -3641,12 +3764,15 @@ class LabelingStudioTab(QWidget):
         self._pending_sam_refine_request = None
         if self.llm_fix_worker is not None and self.llm_fix_worker.isRunning():
             self.llm_fix_worker.cancel()
+        if self.audit_llm_worker is not None and self.audit_llm_worker.isRunning():
+            self.audit_llm_worker.cancel()
         for worker in (
             self.sam_precompute_worker,
             self.sam_hover_worker,
             self.sam_worker,
             self.sam_point_worker,
             self.llm_fix_worker,
+            self.audit_llm_worker,
         ):
             if worker is not None and worker.isRunning():
                 worker.wait(3000)
@@ -4134,10 +4260,31 @@ class LabelingStudioTab(QWidget):
             self.review_banner.setVisible(False)
 
     # ------------------------------------------------------------------
-    # 模型反查脏标注 / 漏标（迷你 FiftyOne 联动）
+    # 模型反查脏标注 / 漏标（迷你 FiftyOne 联动）与 LLM 自动解决
     # ------------------------------------------------------------------
-    def _on_open_label_audit_dialog(self) -> None:
-        """弹出模型反查配置与扫描对话框，完成后按异常严重度置顶排序当前目录。"""
+    def _on_audit_btn_context_menu(self, pos) -> None:
+        """右键「反查」按钮快速按「目录全部 / 当前筛选 / 仅当前图片」打开模型反查弹窗。"""
+        if not self._all_images:
+            return
+        menu = QMenu(self)
+        act_all = menu.addAction(f"反查当前目录全部（{len(self._all_images)} 张）")
+        act_filtered = menu.addAction(f"反查当前筛选结果（{len(self._filtered_images)} 张）")
+        act_filtered.setEnabled(bool(self._filtered_images))
+        cur_img = self.current_image_path()
+        act_cur = menu.addAction(
+            f"仅反查当前图片（{cur_img.name}）" if cur_img is not None else "仅反查当前图片"
+        )
+        act_cur.setEnabled(cur_img is not None)
+        chosen = menu.exec(self.audit_btn.mapToGlobal(pos))
+        if chosen is act_all:
+            self._on_open_label_audit_dialog(initial_scope="all")
+        elif chosen is act_filtered:
+            self._on_open_label_audit_dialog(initial_scope="filtered")
+        elif chosen is act_cur:
+            self._on_open_label_audit_dialog(initial_scope="current")
+
+    def _on_open_label_audit_dialog(self, initial_scope: str = "all") -> None:
+        """弹出模型反查配置与扫描对话框，支持范围选择、按异常度置顶排序与 LLM 自动解决。"""
         if not self._all_images:
             QMessageBox.information(self, "提示", "请先打开包含图片的标注目录。")
             return
@@ -4146,11 +4293,18 @@ class LabelingStudioTab(QWidget):
         dlg = LabelAuditDialog(
             list(self._all_images),
             self.workspace_root,
+            filtered_images=list(self._filtered_images),
+            current_image=self.current_image_path(),
+            initial_scope=initial_scope,
             default_weights=self._audit_weights_path,
             device=self._resolve_sam_device(),
             gpu_guard=self.gpu_guard,
             predictor_override=self._audit_predictor_override,
+            llm_fix_context_provider=lambda: self._build_autofix_llm_context(include_current_doc=True),
             parent=self,
+        )
+        dlg.llm_fix_applied.connect(
+            lambda res: self._on_external_autofix_applied(res, from_audit=True)
         )
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.audit_result is not None:
             chosen_w = dlg.weights_picker.text().strip()
@@ -4173,6 +4327,7 @@ class LabelingStudioTab(QWidget):
                 f"反查异常 {flagged} 张（漏{result.total_missing} 错类{result.total_wrong_label} "
                 f"误标{result.total_spurious} 偏移{result.total_misaligned}）"
             )
+            self.audit_llm_fix_all_btn.setVisible(True)
             self.audit_summary_bar.setVisible(True)
             audit_idx = self.status_filter_combo.findData("audit")
             if audit_idx >= 0:
@@ -4186,18 +4341,24 @@ class LabelingStudioTab(QWidget):
                 self.file_list.setCurrentRow(0)
                 if self._doc is None or self._doc.image_path != self._filtered_images[0]:
                     self._load_image(self._filtered_images[0])
+                else:
+                    self._refresh_audit_banner_and_overlays()
             self.save_state_label.setText(f"模型反查完成：已置顶 {flagged} 张疑似异常图")
         else:
             self.audit_summary_label.setText(
                 f"反查完成（已扫 {result.scanned_images} 张，未发现高置信异常 ✓）"
             )
+            self.audit_llm_fix_all_btn.setVisible(False)
             self.audit_summary_bar.setVisible(True)
             self._apply_file_filter(keep_current=True)
             self._refresh_audit_banner_and_overlays()
             self.save_state_label.setText("模型反查完成：未发现高置信异常")
+        self._refresh_action_states()
 
     def clear_audit_result(self, *, refresh_list: bool = True) -> None:
         """清除当前模型反查结果，恢复默认目录顺序与筛选并隐藏全部预测幽灵框。"""
+        if self.audit_llm_worker is not None and self.audit_llm_worker.isRunning():
+            self.audit_llm_worker.cancel()
         self._audit_result = None
         self._audit_report_map.clear()
         self.audit_summary_bar.setVisible(False)
@@ -4207,6 +4368,172 @@ class LabelingStudioTab(QWidget):
         if refresh_list:
             self._apply_file_filter(keep_current=True)
             self.save_state_label.setText("已清除模型反查结果，恢复默认排序")
+        self._refresh_action_states()
+
+    def _on_audit_llm_fix_current_image_clicked(self) -> None:
+        """使用多模态 LLM 自动解决当前图上的全部模型反查异常（支持 Ctrl+Z 一步撤回）。"""
+        if self._doc is None:
+            return
+        if self.audit_llm_worker is not None and self.audit_llm_worker.isRunning():
+            return
+        resolved = self._doc.image_path.resolve()
+        report = self._audit_report_map.get(resolved)
+        if report is None or not report.has_issues:
+            return
+        ctx = self._build_autofix_llm_context(include_current_doc=True)
+        if ctx is None:
+            return
+        cfg, allowed_classes, workspace_root, doc_overrides, client_override = ctx
+        extra_cls = list(self._audit_result.model_classes) if self._audit_result is not None else []
+        merged_classes = list(dict.fromkeys(list(allowed_classes) + extra_cls))
+
+        self.audit_llm_worker = _WorkbenchAuditLlmFixWorker(
+            [report],
+            cfg,
+            merged_classes,
+            workspace_root=workspace_root,
+            save_to_disk=False,
+            single_image_mode=True,
+            doc_override_map=doc_overrides,
+            client_override=client_override,
+        )
+        self.audit_llm_worker.finished_result.connect(self._on_workbench_audit_llm_finished)
+        self.audit_llm_worker.failed.connect(self._on_workbench_audit_llm_failed)
+        self.audit_llm_worker.finished.connect(self._refresh_action_states)
+        model_label = (cfg.model_name or "LLM").strip()
+        msg = f"正在使用 {model_label} 自动解决当前图 {len(report.issues)} 项反查异常..."
+        self.save_state_label.setText(msg)
+        self.canvas.show_hud_message(msg, color="#7e22ce", duration_ms=4000)
+        self.audit_llm_worker.start()
+        self._refresh_action_states()
+
+    def _on_audit_llm_fix_all_clicked(self) -> None:
+        """使用多模态 LLM 批量解决当前剩余全部反查异常图；运行中再次点击可安全停止。"""
+        if self.audit_llm_worker is not None and self.audit_llm_worker.isRunning():
+            self.audit_llm_worker.cancel()
+            self.save_state_label.setText("正在停止 LLM 批量解决反查异常...")
+            self.audit_llm_fix_all_btn.setEnabled(False)
+            return
+
+        flagged = [r for r in self._audit_report_map.values() if r.has_issues]
+        if not flagged:
+            return
+        if len(flagged) >= 20:
+            reply = QMessageBox.question(
+                self,
+                "确认批量 LLM 自动解决",
+                f"即将调用 AI 大模型自动核验并解决剩余 {len(flagged)} 张反查异常图。\n"
+                "改写前会自动备份原 .json 文件，且执行过程中可点击「停止」中止。\n\n确定继续吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        if not self._may_continue():
+            return
+        ctx = self._build_autofix_llm_context(include_current_doc=True)
+        if ctx is None:
+            return
+        cfg, allowed_classes, workspace_root, doc_overrides, client_override = ctx
+        extra_cls = list(self._audit_result.model_classes) if self._audit_result is not None else []
+        merged_classes = list(dict.fromkeys(list(allowed_classes) + extra_cls))
+
+        self.audit_llm_worker = _WorkbenchAuditLlmFixWorker(
+            flagged,
+            cfg,
+            merged_classes,
+            workspace_root=workspace_root,
+            save_to_disk=True,
+            single_image_mode=False,
+            doc_override_map=doc_overrides,
+            client_override=client_override,
+        )
+        self.audit_llm_worker.progress.connect(self._on_workbench_audit_llm_progress)
+        self.audit_llm_worker.finished_result.connect(self._on_workbench_audit_llm_finished)
+        self.audit_llm_worker.failed.connect(self._on_workbench_audit_llm_failed)
+        self.audit_llm_worker.finished.connect(self._refresh_action_states)
+        model_label = (cfg.model_name or "LLM").strip()
+        self.save_state_label.setText(f"正在使用 {model_label} 批量解决 {len(flagged)} 张反查异常图...")
+        self.audit_llm_worker.start()
+        self._refresh_action_states()
+
+    def _on_workbench_audit_llm_progress(self, cur: int, total: int, name: str) -> None:
+        self.save_state_label.setText(f"LLM 自动解决反查 ({cur}/{total})：{name}")
+
+    def _on_workbench_audit_llm_finished(self, result_obj: Any, single_image_mode: bool) -> None:
+        if not isinstance(result_obj, BatchAutoFixResult):
+            self._refresh_action_states()
+            return
+        if single_image_mode:
+            if not result_obj.outcomes:
+                self._refresh_action_states()
+                return
+            out = result_obj.outcomes[0]
+            if out.error:
+                self.save_state_label.setText("LLM 解决当前图异常失败")
+                QMessageBox.warning(self, "LLM 自动解决失败", out.error)
+                self._refresh_action_states()
+                return
+            if self._doc is None or self._doc.image_path.resolve() != out.image_path.resolve():
+                self.save_state_label.setText("已切离原图，跳过单图 LLM 反查结果回填")
+                self._refresh_action_states()
+                return
+            if out.changed and out.updated_doc is not None:
+                self._push_undo_snapshot()
+                new_labels = [
+                    b.label for b in out.updated_doc.boxes if b.label and b.label not in self._classes
+                ]
+                if new_labels:
+                    self._merge_classes(new_labels, replace_order=False)
+                self._doc.boxes = [b.clone() for b in out.updated_doc.boxes]
+                self._doc.flags = copy.deepcopy(out.updated_doc.flags)
+                self._reset_box_visibility_state()
+                self._locked_box_indices.clear()
+                self._apply_boxes_change(selected_idx=len(self._doc.boxes) - 1 if self._doc.boxes else -1)
+            # 该图所有反查异常已由 LLM 完整核验裁决，移出本轮异常清单
+            self._audit_report_map.pop(out.image_path.resolve(), None)
+            self._sync_after_audit_map_changed()
+            summary = result_obj.summary_text() + ("（Ctrl+Z 可撤回）" if out.changed else "")
+            self.save_state_label.setText(summary)
+            self.canvas.show_hud_message(
+                summary,
+                color="#1a7f37" if out.changed else "#57606a",
+                duration_ms=3000,
+            )
+            self._refresh_action_states()
+            return
+
+        # 批量落盘模式
+        self._on_external_autofix_applied(result_obj, from_audit=True)
+        summary = result_obj.summary_text()
+        if result_obj.backup_dir is not None:
+            summary += f"（已备份至 {result_obj.backup_dir.name}）"
+        self.save_state_label.setText(summary)
+        self.canvas.show_hud_message(
+            summary,
+            color="#1a7f37" if result_obj.changed_images else "#57606a",
+            duration_ms=3200,
+        )
+        self._refresh_action_states()
+
+    def _on_workbench_audit_llm_failed(self, msg: str) -> None:
+        self.save_state_label.setText("LLM 自动解决反查异常失败")
+        self._refresh_action_states()
+        QMessageBox.warning(self, "LLM 自动解决失败", msg)
+
+    def _sync_after_audit_map_changed(self) -> None:
+        """在 `_audit_report_map` 移除已解决图片后，同步异常汇总条、下拉筛选与画布横幅。"""
+        remaining_flagged = sum(1 for r in self._audit_report_map.values() if r.has_issues)
+        self._sync_audit_filter_option(remaining_flagged)
+        if remaining_flagged > 0:
+            self.audit_summary_label.setText(f"剩余反查异常 {remaining_flagged} 张")
+            self.audit_llm_fix_all_btn.setVisible(True)
+        else:
+            self.audit_summary_label.setText("本轮反查异常已全部处理 ✓")
+            self.audit_llm_fix_all_btn.setVisible(False)
+        self._refresh_audit_banner_and_overlays()
+        self._apply_file_filter(keep_current=True)
 
     def _sync_audit_filter_option(self, flagged_count: int) -> None:
         existing_idx = self.status_filter_combo.findData("audit")
@@ -4357,14 +4684,8 @@ class LabelingStudioTab(QWidget):
         if resolved not in self._audit_report_map:
             return
         self._audit_report_map.pop(resolved, None)
-        remaining_flagged = sum(1 for r in self._audit_report_map.values() if r.has_issues)
-        self._sync_audit_filter_option(remaining_flagged)
-        if remaining_flagged > 0:
-            self.audit_summary_label.setText(f"剩余反查异常 {remaining_flagged} 张")
-        else:
-            self.audit_summary_label.setText("本轮反查异常已全部处理 ✓")
-        self._refresh_audit_banner_and_overlays()
-        self._apply_file_filter(keep_current=True)
+        self._sync_after_audit_map_changed()
+        self._refresh_action_states()
         self.save_state_label.setText("已将当前图移出本轮反查异常列表")
 
     def _refresh_footer_and_title(self) -> None:
@@ -4373,7 +4694,15 @@ class LabelingStudioTab(QWidget):
             self.save_state_label.setText("")
             return
         dirty_mark = " *" if self._dirty else ""
-        self.status_label.setText(f"{self._doc.image_path}{dirty_mark}")
+        parent_name = self._doc.image_path.parent.name
+        compact_path = (
+            f"{parent_name} / {self._doc.image_path.name}{dirty_mark}"
+            if parent_name
+            else f"{self._doc.image_path.name}{dirty_mark}"
+        )
+        full_path = f"{self._doc.image_path}{dirty_mark}"
+        path_tip = f"所在目录：{self._doc.image_path.parent}\n当前文件：{full_path}"
+        self.status_label.set_display_and_full_text(compact_path, full_path, tooltip=path_tip)
         box_cnt = len(self._doc.boxes)
         box_color = "#0550ae" if box_cnt > 0 else "#8c959f"
         self.img_info_label.setText(
@@ -4410,6 +4739,7 @@ class LabelingStudioTab(QWidget):
         sam_busy = self.sam_worker is not None and self.sam_worker.isRunning()
         sam_point_busy = self.sam_point_worker is not None and self.sam_point_worker.isRunning()
         llm_busy = self.llm_fix_worker is not None and self.llm_fix_worker.isRunning()
+        audit_llm_busy = self.audit_llm_worker is not None and self.audit_llm_worker.isRunning()
 
         self.dup_box_btn.setEnabled(has_sel)
         self.del_box_btn.setEnabled(has_unlocked_sel)
@@ -4458,6 +4788,11 @@ class LabelingStudioTab(QWidget):
         self.llm_fix_btn.setText("AI精修中" if llm_busy else "AI修框(G)")
         self.box_llm_fix_inline_btn.setEnabled(has_sel and not is_multi and not sel_locked and not llm_busy)
         self.box_llm_fix_inline_btn.setText("AI精修中" if llm_busy else "AI精修(G)")
+        self.audit_llm_fix_img_btn.setEnabled(has_img and not audit_llm_busy)
+        self.audit_llm_fix_img_btn.setText("LLM 解决中..." if audit_llm_busy else "LLM 解决此图")
+        remaining_audit = sum(1 for r in self._audit_report_map.values() if r.has_issues)
+        self.audit_llm_fix_all_btn.setEnabled(audit_llm_busy or remaining_audit > 0)
+        self.audit_llm_fix_all_btn.setText("停止解决" if audit_llm_busy else "LLM 解决")
         self._refresh_box_visibility_controls()
 
     # ------------------------------------------------------------------
@@ -4602,7 +4937,9 @@ class LabelingStudioTab(QWidget):
         )
         self.canvas.viewport().update()
         if self._health_dialog is not None and self._health_dialog.isVisible():
-            self._health_dialog.update_report(self._build_dataset_health_report())
+            scope = self._health_dialog.current_scope()
+            self._health_dialog.sync_scope_options(initial_scope=scope, trigger_rescan=False)
+            self._health_dialog.update_report(self._build_dataset_health_report(scope))
         self.save_state_label.setText(msg)
         return True
 
@@ -8048,26 +8385,188 @@ class LabelingStudioTab(QWidget):
             return True
         return False
 
-    def _build_dataset_health_report(self) -> DatasetHealthReport:
-        """基于当前目录图片与类别清单运行纯离线健康体检（若当前图有未保存改动先落盘同步）。"""
+    def _images_for_scope(self, scope: str) -> list[Path]:
+        """按范围键返回对应图片路径列表：`all`（目录全部）、`filtered`（当前筛选）、`current`（仅当前图）。"""
+        if scope == "current":
+            cur = self.current_image_path()
+            return [cur] if cur is not None else []
+        if scope == "filtered":
+            return list(self._filtered_images)
+        return list(self._all_images)
+
+    def _health_scope_options(self) -> list[tuple[str, str]]:
+        """构造健康体检范围下拉框的实时选项列表 `(scope_key, display_label)`。"""
+        options: list[tuple[str, str]] = [
+            ("all", f"当前目录全部（{len(self._all_images)} 张）"),
+            ("filtered", f"当前筛选结果（{len(self._filtered_images)} 张）"),
+        ]
+        cur = self.current_image_path()
+        if cur is not None:
+            options.append(("current", f"仅当前图片（{cur.name}）"))
+        return options
+
+    def _build_autofix_llm_context(
+        self,
+        *,
+        include_current_doc: bool = True,
+    ) -> tuple[Any, list[str], Path | None, dict[Path, ImageAnnotationDoc], Any | None] | None:
+        """校验全局 LLM 配置并构造供体检/反查自动解决使用的执行上下文。"""
+        prefs = self.settings_store.preferences
+        if self._llm_fix_client_override is None:
+            ok, err_msg = validate_llm_credentials(prefs)
+            if not ok:
+                QMessageBox.warning(self, "缺少 AI 大模型配置", err_msg)
+                return None
+
+        cfg = build_llm_probe_config(prefs, self.workspace_root)
+        extra_classes: list[str] = []
+        if self._review_guidance_provider is not None:
+            extra_classes, guideline = self._review_guidance_provider()
+            cfg.custom_guideline = guideline
+        elif self._review_config_provider is not None:
+            legacy_cfg = self._review_config_provider()
+            extra_classes = list(getattr(legacy_cfg, "allowed_classes", []) or [])
+            cfg.custom_guideline = str(getattr(legacy_cfg, "custom_guideline", "") or "").strip()
+
+        merged_classes: list[str] = []
+        seen: set[str] = set()
+        for raw_cls in list(self._classes) + extra_classes:
+            name = str(raw_cls).strip()
+            if name and name not in seen:
+                seen.add(name)
+                merged_classes.append(name)
+        cfg.allowed_classes = merged_classes
+
+        doc_overrides: dict[Path, ImageAnnotationDoc] = {}
+        if include_current_doc and self._doc is not None:
+            if self._dirty and self.auto_save_chk.isChecked():
+                self.save_current_annotation(force=True)
+            doc_overrides[self._doc.image_path.resolve()] = ImageAnnotationDoc(
+                image_path=self._doc.image_path,
+                json_path=self._doc.json_path,
+                image_width=self._doc.image_width,
+                image_height=self._doc.image_height,
+                boxes=[b.clone() for b in self._doc.boxes],
+                flags=copy.deepcopy(self._doc.flags),
+                preserved_shapes=copy.deepcopy(self._doc.preserved_shapes),
+                version=self._doc.version,
+                has_json_file=self._doc.has_json_file,
+            )
+        return cfg, merged_classes, self.workspace_root, doc_overrides, self._llm_fix_client_override
+
+    def _on_external_autofix_applied(
+        self,
+        result_obj: Any,
+        *,
+        from_audit: bool = False,
+    ) -> None:
+        """同步体检面板或反查流程中 LLM 批量写盘的结果到工作台内存、列表与进度条。"""
+        if not isinstance(result_obj, BatchAutoFixResult):
+            return
+        self._suppress_watch_until = time.monotonic() + 1.2
+        unseen_labels: list[str] = []
+        cur_path = self._doc.image_path.resolve() if self._doc is not None else None
+        cur_updated_doc: ImageAnnotationDoc | None = None
+
+        for out in result_obj.outcomes:
+            resolved = out.image_path.resolve()
+            if out.changed:
+                if resolved in self._status_map:
+                    self._status_map[resolved] = inspect_image_status(resolved)
+                if out.updated_doc is not None:
+                    for b in out.updated_doc.boxes:
+                        if b.label and b.label not in self._classes and b.label not in unseen_labels:
+                            unseen_labels.append(b.label)
+                    if cur_path is not None and resolved == cur_path:
+                        cur_updated_doc = out.updated_doc
+            if from_audit and not out.error:
+                self._audit_report_map.pop(resolved, None)
+
+        if unseen_labels:
+            self._merge_classes(unseen_labels, replace_order=False)
+
+        if cur_updated_doc is not None and self._doc is not None:
+            self._push_undo_snapshot()
+            self._doc.boxes = [b.clone() for b in cur_updated_doc.boxes]
+            self._doc.flags = copy.deepcopy(cur_updated_doc.flags)
+            self._doc.has_json_file = cur_updated_doc.has_json_file
+            self._dirty = False
+            self._reset_box_visibility_state()
+            self._locked_box_indices.clear()
+            self.canvas.set_boxes(self._doc.boxes, selected_index=-1)
+            self._refresh_shape_list(selected_idx=-1)
+            self._refresh_class_counts()
+            self._refresh_review_banner()
+            self._refresh_confidence_filter_bar()
+            self._refresh_footer_and_title()
+
+        if from_audit:
+            self._sync_after_audit_map_changed()
+        else:
+            self._apply_file_filter(keep_current=True)
+            self._refresh_progress_summary()
+
+        if result_obj.changed_images and self._current_dir is not None:
+            self.annotations_changed.emit(str(self._current_dir))
+        self._refresh_action_states()
+
+    def _on_health_btn_context_menu(self, pos) -> None:
+        """右键「体检」按钮快速按「目录全部 / 当前筛选 / 仅当前图片」打开健康体检面板。"""
+        if not self._all_images:
+            return
+        menu = QMenu(self)
+        act_all = menu.addAction(f"体检当前目录全部（{len(self._all_images)} 张）")
+        act_filtered = menu.addAction(f"体检当前筛选结果（{len(self._filtered_images)} 张）")
+        act_filtered.setEnabled(bool(self._filtered_images))
+        cur_img = self.current_image_path()
+        act_cur = menu.addAction(
+            f"仅体检当前图片（{cur_img.name}）" if cur_img is not None else "仅体检当前图片"
+        )
+        act_cur.setEnabled(cur_img is not None)
+        chosen = menu.exec(self.health_check_btn.mapToGlobal(pos))
+        if chosen is act_all:
+            self.open_dataset_health_dialog(scope="all")
+        elif chosen is act_filtered:
+            self.open_dataset_health_dialog(scope="filtered")
+        elif chosen is act_cur:
+            self.open_dataset_health_dialog(scope="current")
+
+    def _build_dataset_health_report(self, scope: str = "all") -> DatasetHealthReport:
+        """基于指定范围图片与类别清单运行纯离线健康体检（若当前图有未保存改动先落盘同步）。"""
         if self._doc is not None and self._dirty and self.auto_save_chk.isChecked():
             self.save_current_annotation(force=True)
-        return analyze_dataset_health(self._all_images, known_classes=self._classes)
+        target_images = self._images_for_scope(scope)
+        return analyze_dataset_health(target_images, known_classes=self._classes)
 
-    def open_dataset_health_dialog(self) -> DatasetHealthDialog | None:
-        """打开（或刷新并置顶）数据集标注健康体检面板。"""
+    def open_dataset_health_dialog(self, scope: str | None = None) -> DatasetHealthDialog | None:
+        """打开（或刷新并置顶）数据集标注健康体检面板；可选指定初始范围 `all` / `filtered` / `current`。"""
         if not self._all_images:
             QMessageBox.information(self, "提示", "请先打开包含图片的标注目录。")
             return None
-        report = self._build_dataset_health_report()
+        effective_scope = scope or (
+            self._health_dialog.current_scope() if self._health_dialog is not None else "all"
+        )
+        report = self._build_dataset_health_report(effective_scope)
         if self._health_dialog is None:
             self._health_dialog = DatasetHealthDialog(
                 report,
                 rescan_provider=self._build_dataset_health_report,
+                scope_options_provider=self._health_scope_options,
+                initial_scope=effective_scope,
+                llm_fix_context_provider=lambda: self._build_autofix_llm_context(
+                    include_current_doc=True
+                ),
                 parent=self,
             )
             self._health_dialog.jump_to_target.connect(self._jump_to_health_target)
+            self._health_dialog.llm_fix_applied.connect(
+                lambda res: self._on_external_autofix_applied(res, from_audit=False)
+            )
         else:
+            self._health_dialog.sync_scope_options(
+                initial_scope=effective_scope,
+                trigger_rescan=False,
+            )
             self._health_dialog.update_report(report)
         self._health_dialog.show()
         self._health_dialog.raise_()
