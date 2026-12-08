@@ -293,6 +293,9 @@ class AnnotationCanvasView(QGraphicsView):
     MAX_ZOOM = 25.0
     MIN_BOX_SIZE_PX = 2.0
     DRAG_THRESHOLD_PX = 4.0
+    # 画框首点按下至松手期间未形成有效矩形时，低于此位移（屏幕 px）视为手部微滑并锁定第一角点，
+    # 超过此位移仍为零宽/零高废线（例如沿图像边界长距离误拖）才取消本次草稿
+    INVALID_DRAG_CANCEL_PX = 24.0
     HANDLE_DRAG_THRESHOLD_PX = 2.5
     PIXEL_SHARP_ZOOM = 2.0
     EDGE_SCROLL_MARGIN_PX = 28.0
@@ -430,6 +433,7 @@ class AnnotationCanvasView(QGraphicsView):
         # 轻量顶部悬浮胶囊提示状态
         self._hud_message: str = ""
         self._hud_accent: QColor = QColor("#0969da")
+        self._last_hud_rect: QRectF | None = None
         self._hud_timer = QTimer(self)
         self._hud_timer.setSingleShot(True)
         self._hud_timer.timeout.connect(self._clear_hud_message)
@@ -981,6 +985,9 @@ class AnnotationCanvasView(QGraphicsView):
         else:
             normalized = self.MODE_EDIT
         changed = normalized != self._mode
+        if not changed:
+            # 已处于目标模式时保持幂等，不打断正在进行的画框首点或 SAM 点选草稿
+            return
         had_sam = self.has_sam_prompt()
         self._mode = normalized
         self._cancel_transient_interactions()
@@ -988,8 +995,7 @@ class AnnotationCanvasView(QGraphicsView):
         self.viewport().update()
         if had_sam:
             self.sam_points_changed.emit([])
-        if changed:
-            self.mode_changed.emit(self._mode)
+        self.mode_changed.emit(self._mode)
 
     def cancel_active_draft(self) -> bool:
         """取消当前未落地的画框草稿、SAM 点选草稿或框编辑拖拽；存在活跃草稿时返回 `True`。"""
@@ -1874,6 +1880,9 @@ class AnnotationCanvasView(QGraphicsView):
                 self._emit_drawn_box_if_valid(start_pt, clamped)
                 event.accept()
                 return
+            if self._hud_message:
+                self._hud_timer.stop()
+                self._hud_message = ""
             self._draw_state = "pressing"
             self._draw_press_view_pos = view_pos
             self._draw_dragged = False
@@ -2061,7 +2070,7 @@ class AnnotationCanvasView(QGraphicsView):
             self._hover_idx = -1
             self._hover_handle = None
             self._update_cursor_for_hover()
-            if self._always_show_crosshair or self._loupe_enabled:
+            if self._always_show_crosshair or self._loupe_enabled or bool(self._hud_message):
                 self.viewport().update()
             return
 
@@ -2146,6 +2155,7 @@ class AnnotationCanvasView(QGraphicsView):
             (self._hover_idx, self._hover_handle) != prev_hover
             or self._always_show_crosshair
             or self._loupe_enabled
+            or bool(self._hud_message)
         ):
             self.viewport().update()
 
@@ -2214,7 +2224,7 @@ class AnnotationCanvasView(QGraphicsView):
             super().mouseReleaseEvent(event)
             return
 
-        # 画框模式左键松手：拖拽≥4px 直接落框；轻点则锁定第一角点等待第二点
+        # 画框模式左键松手：拖拽形成有效矩形直接落框；轻点或未成框的微滑则锁定第一角点等待第二点
         if self._mode == self.MODE_DRAW and self._draw_state == "pressing":
             self._stop_edge_scroll()
             end_pt = self._clamp_point(scene_pos)
@@ -2222,13 +2232,22 @@ class AnnotationCanvasView(QGraphicsView):
                 view_pos.x() - self._draw_press_view_pos.x(),
                 view_pos.y() - self._draw_press_view_pos.y(),
             )
-            if self._draw_dragged or dist >= self.DRAG_THRESHOLD_PX:
+            box_w = abs(end_pt.x() - self._draw_start.x())
+            box_h = abs(end_pt.y() - self._draw_start.y())
+            is_valid_box = box_w >= self.MIN_BOX_SIZE_PX and box_h >= self.MIN_BOX_SIZE_PX
+            if (self._draw_dragged or dist >= self.DRAG_THRESHOLD_PX) and is_valid_box:
                 start_pt = self._draw_start
                 self._draw_state = "idle"
                 self._draw_dragged = False
                 self.viewport().update()
                 self._emit_drawn_box_if_valid(start_pt, end_pt)
+            elif dist >= self.INVALID_DRAG_CANCEL_PX:
+                # 长距离沿边拉出零宽/零高废线时取消草稿，避免误锁起点
+                self._draw_state = "idle"
+                self._draw_dragged = False
+                self.viewport().update()
             else:
+                # 轻点或手部轻微滑动（放大视图/横向微滑尚未成框）均稳妥锁定第一角点进入两点画框
                 self._draw_state = "waiting_second"
                 self._draw_dragged = False
                 self._draw_current = end_pt
@@ -2330,6 +2349,10 @@ class AnnotationCanvasView(QGraphicsView):
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if self._image_width <= 0 or event.button() != Qt.MouseButton.LeftButton:
             super().mouseDoubleClickEvent(event)
+            return
+        # 画框与 SAM 点选模式下快速连点不具双击语义，直接转为普通左键按下，防止 500ms 内首点被吞
+        if self._mode in (self.MODE_DRAW, self.MODE_SAM_POINT):
+            self.mousePressEvent(event)
             return
         self._stop_edge_scroll()
         self._reset_edit_drag_state()
@@ -2898,10 +2921,13 @@ class AnnotationCanvasView(QGraphicsView):
             text = self._hud_message
             dot_color = QColor(self._hud_accent)
         else:
+            self._last_hud_rect = None
             return
 
         vw = self.viewport().width()
+        vh = self.viewport().height()
         if vw < 120:
+            self._last_hud_rect = None
             return
 
         painter.save()
@@ -2919,6 +2945,15 @@ class AnnotationCanvasView(QGraphicsView):
         px = (float(vw) - pill_w) / 2.0
         py = 10.0
         pill = QRectF(px, py, pill_w, pill_h)
+        # 光标移近顶部胶囊区域时自动避让到底部上方，彻底避免视觉遮挡顶部目标与落点锚点
+        if (
+            self._last_cursor_view_pos is not None
+            and vh >= 120
+            and pill.adjusted(-24.0, -14.0, 24.0, 24.0).contains(self._last_cursor_view_pos)
+        ):
+            py = max(10.0, float(vh) - pill_h - 10.0)
+            pill = QRectF(px, py, pill_w, pill_h)
+        self._last_hud_rect = QRectF(pill)
 
         painter.setBrush(QBrush(QColor(22, 27, 34, 212)))
         painter.setPen(QPen(QColor(255, 255, 255, 42), 1.0))

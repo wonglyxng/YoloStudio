@@ -5380,3 +5380,134 @@ def test_workbench_header_path_bar_scoped_health_audit_and_llm_autofix(
     finally:
         assert win.labeling_tab.prepare_for_close() is True
         win.close()
+
+
+def test_annotation_canvas_draw_first_point_reliability_and_hud_avoidance(
+    qt_app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证画框首点微滑不丢点、快速连点(双击间隔)不吞点、重复按键不清空首点以及顶部 HUD 光标避让。"""
+    from PyQt6.QtCore import QEvent, QPoint, QPointF
+    from PyQt6.QtGui import QKeyEvent, QMouseEvent
+
+    from yolo_studio.gui.annotation_canvas import AnnotationCanvasView
+
+    frames_dir = tmp_path / "draw_reliability"
+    f0 = frames_dir / "frame_000.jpg"
+    _write_sample_frame(f0, (800, 600))
+    (frames_dir / "classes.txt").write_text("player\nmonster\n", encoding="utf-8")
+
+    win = _make_window(tmp_path)
+    win.show()
+    QTest.qWaitForWindowExposed(win)
+    qt_app.processEvents()
+    try:
+        tab = win.labeling_tab
+        win.tabs.setCurrentWidget(tab)
+        assert tab.open_directory(frames_dir) is True
+        qt_app.processEvents()
+
+        canvas = tab.canvas
+        drawn: list[tuple[float, float, float, float]] = []
+        canvas.box_drawn.connect(lambda *a: drawn.append(a))
+
+        # 按 R 进入画框模式，触发顶部 HUD 提示
+        QTest.keyClick(canvas, Qt.Key.Key_R)
+        qt_app.processEvents()
+        assert canvas.drawing() is True
+        assert "画框模式" in canvas._hud_message
+
+        # 1) 顶部 HUD 光标避让：光标在中部时胶囊在顶部；移近顶部胶囊区时自动避让到底部上方
+        vw = canvas.viewport().width()
+        vh = canvas.viewport().height()
+        QTest.mouseMove(canvas.viewport(), QPoint(vw // 2, vh // 2))
+        canvas.viewport().grab()
+        qt_app.processEvents()
+        assert canvas._last_hud_rect is not None
+        assert canvas._last_hud_rect.top() == pytest.approx(10.0, abs=1.0)
+
+        QTest.mouseMove(canvas.viewport(), QPoint(vw // 2, 20))
+        canvas.viewport().grab()
+        qt_app.processEvents()
+        assert canvas._last_hud_rect is not None
+        assert canvas._last_hud_rect.top() > vh / 2.0
+
+        # 2) 按下第一点瞬间自动清掉普通瞬态提示；手部横向微滑 8px（高度不足 2px）不再丢回 idle，而是锁定第一角点
+        p1_vp = canvas.mapFromScene(QPointF(200.0, 200.0))
+        slip_vp = QPoint(p1_vp.x() + 8, p1_vp.y())
+        QTest.mousePress(canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p1_vp)
+        assert canvas._hud_message == ""
+        QTest.mouseMove(canvas.viewport(), slip_vp)
+        QTest.mouseRelease(canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, slip_vp)
+        qt_app.processEvents()
+        assert canvas._draw_state == "waiting_second"
+        assert len(drawn) == 0
+
+        # 3) 已锁定第一点时，长按 R 自动重复或同模式重调 set_mode(MODE_DRAW) 不得清空首点
+        repeat_r = QKeyEvent(
+            QEvent.Type.KeyPress,
+            Qt.Key.Key_R,
+            Qt.KeyboardModifier.NoModifier,
+            "r",
+            True,
+            1,
+        )
+        QApplication.sendEvent(canvas, repeat_r)
+        canvas.set_mode(AnnotationCanvasView.MODE_DRAW)
+        qt_app.processEvents()
+        assert canvas._draw_state == "waiting_second"
+
+        # 点击第二点完成成框
+        p2_vp = canvas.mapFromScene(QPointF(360.0, 340.0))
+        QTest.mouseClick(canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p2_vp)
+        qt_app.processEvents()
+        assert canvas._draw_state == "idle"
+        assert len(drawn) == 1
+
+        # 4) 默认画完一框自动回编辑态，立刻再按 R 进入画框并在 500ms 双击间隔内快速点击（触发 mouseDoubleClickEvent）
+        QTest.keyClick(canvas, Qt.Key.Key_R)
+        qt_app.processEvents()
+        assert canvas.drawing() is True
+        fast_vp = canvas.mapFromScene(QPointF(420.0, 180.0))
+        dbl_ev = QMouseEvent(
+            QEvent.Type.MouseButtonDblClick,
+            QPointF(fast_vp),
+            QPointF(canvas.viewport().mapToGlobal(fast_vp)),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        canvas.mouseDoubleClickEvent(dbl_ev)
+        QTest.mouseRelease(canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, fast_vp)
+        qt_app.processEvents()
+        assert canvas._draw_state == "waiting_second"
+
+        # 取消草稿后验证：长距离水平废拖（>=24px 且高度 0）仍干净取消回 idle，不误锁起点
+        canvas.cancel_active_draft()
+        assert canvas._draw_state == "idle"
+        long_slip_vp = QPoint(p1_vp.x() + 40, p1_vp.y())
+        QTest.mousePress(canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p1_vp)
+        QTest.mouseMove(canvas.viewport(), long_slip_vp)
+        QTest.mouseRelease(canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, long_slip_vp)
+        qt_app.processEvents()
+        assert canvas._draw_state == "idle"
+
+        # 5) SAM 点选模式下快速连点（mouseDoubleClickEvent）同样不丢前景点（屏蔽后台模型推理以免依赖本地权重）
+        monkeypatch.setattr(tab, "_schedule_sam_precompute", lambda **_kw: None)
+        monkeypatch.setattr(tab, "_on_sam_points_changed", lambda _pts: None)
+        canvas.set_mode(AnnotationCanvasView.MODE_SAM_POINT)
+        qt_app.processEvents()
+        sam_vp = canvas.mapFromScene(QPointF(300.0, 260.0))
+        sam_dbl = QMouseEvent(
+            QEvent.Type.MouseButtonDblClick,
+            QPointF(sam_vp),
+            QPointF(canvas.viewport().mapToGlobal(sam_vp)),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        canvas.mouseDoubleClickEvent(sam_dbl)
+        qt_app.processEvents()
+        assert len(canvas.sam_points()) == 1
+    finally:
+        assert win.labeling_tab.prepare_for_close() is True
+        win.close()

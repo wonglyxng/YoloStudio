@@ -3210,16 +3210,20 @@ class LabelingStudioTab(QWidget):
             self.show_shortcut_help()
             return True
         if key in (Qt.Key.Key_R, Qt.Key.Key_W):
-            self.canvas.set_mode(AnnotationCanvasView.MODE_DRAW)
+            if not event.isAutoRepeat():
+                self.canvas.set_mode(AnnotationCanvasView.MODE_DRAW)
             return True
         if key == Qt.Key.Key_Q:
-            self.canvas.set_mode(AnnotationCanvasView.MODE_SAM_POINT)
+            if not event.isAutoRepeat():
+                self.canvas.set_mode(AnnotationCanvasView.MODE_SAM_POINT)
             return True
         if key == Qt.Key.Key_E:
-            self.canvas.set_mode(AnnotationCanvasView.MODE_EDIT)
+            if not event.isAutoRepeat():
+                self.canvas.set_mode(AnnotationCanvasView.MODE_EDIT)
             return True
         if key == Qt.Key.Key_H:
-            self.canvas.set_mode(AnnotationCanvasView.MODE_PAN)
+            if not event.isAutoRepeat():
+                self.canvas.set_mode(AnnotationCanvasView.MODE_PAN)
             return True
         if key == Qt.Key.Key_G:
             if self._doc is not None and self.canvas.selected_index() >= 0:
