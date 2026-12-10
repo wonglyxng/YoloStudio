@@ -401,15 +401,21 @@ class WeightsInspectWorker(QThread):
     finished_metadata = Signal(int, object)
     failed = Signal(int, str)
 
-    def __init__(self, weights_path: Path, request_id: int = 0) -> None:
+    def __init__(
+        self,
+        weights_path: Path,
+        request_id: int = 0,
+        data_yaml: Path | None = None,
+    ) -> None:
         super().__init__()
         self.weights_path = weights_path
         self.request_id = request_id
+        self.data_yaml = data_yaml
 
     def run(self) -> None:
         """线程入口：执行只读 `inspect_weights_metadata` 并将结果或异常派发至主线程。"""
         try:
-            meta = inspect_weights_metadata(self.weights_path)
+            meta = inspect_weights_metadata(self.weights_path, data_yaml=self.data_yaml)
             self.finished_metadata.emit(self.request_id, meta)
         except Exception as exc:
             self.failed.emit(self.request_id, str(exc))

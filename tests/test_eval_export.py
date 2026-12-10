@@ -1940,9 +1940,36 @@ def test_eval_tab_predict_render_controls_and_zoom_preview(
 def test_rect_train_metadata_parsing_and_export_io_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证 `rect=True` 矩形训练权重的元数据解析、尺寸文案格式化及导出长边一致性校验。"""
+    """验证 `rect=True` 矩形训练权重的元数据解析、主导矩形尺寸推导及导出长边一致性校验。"""
+    import numpy as np
+    from PIL import Image
+
     pt_file = tmp_path / "rect_best.pt"
     pt_file.write_bytes(b"fake-pt")
+
+    # 构造模拟数据集：16:9.35 宽屏（1368×800 / 1360×792），在 imgsz=960, stride=32, pad=0 下对应 576×960
+    ds_dir = tmp_path / "ds_rect"
+    img_dir = ds_dir / "images" / "train"
+    lbl_dir = ds_dir / "labels"
+    img_dir.mkdir(parents=True)
+    lbl_dir.mkdir(parents=True)
+    data_yaml = ds_dir / "data.yaml"
+    data_yaml.write_text(
+        f"path: {ds_dir.as_posix()}\ntrain: images/train\nval: images/train\nnames:\n  0: player\n",
+        encoding="utf-8",
+    )
+    # 1) 优先从 Ultralytics train.cache 推导主导矩形尺寸 576×960
+    cache_path = lbl_dir / "train.cache"
+    cache_payload = {
+        "labels": [
+            {"shape": (800, 1368)},
+            {"shape": (792, 1360)},
+        ]
+        * 12
+    }
+    np.save(str(cache_path), cache_payload, allow_pickle=True)
+    # np.save 会追加 .npy 后缀，重命名为 Ultralytics 标准的 train.cache
+    (lbl_dir / "train.cache.npy").replace(cache_path)
 
     fake_head = types.SimpleNamespace(one2one_cv2=object(), cv2=object())
     fake_model = types.SimpleNamespace(
@@ -1955,7 +1982,13 @@ def test_rect_train_metadata_parsing_and_export_io_warnings(
     fake_ckpt = {
         "ema": fake_model,
         # train_args.rect=True 应优先于 model.args.rect=False
-        "train_args": {"imgsz": 960, "task": "detect", "rect": True},
+        "train_args": {
+            "imgsz": 960,
+            "task": "detect",
+            "rect": True,
+            "batch": 8,
+            "data": str(data_yaml),
+        },
         "epoch": 154,
     }
 
@@ -1969,14 +2002,77 @@ def test_rect_train_metadata_parsing_and_export_io_warnings(
     monkeypatch.setitem(sys.modules, "ultralytics.nn", fake_nn_mod)
     monkeypatch.setitem(sys.modules, "ultralytics.nn.tasks", fake_tasks_mod)
 
-    meta_rect = inspect_weights_metadata(pt_file)
-    assert meta_rect.train_imgsz == (960, 960)
-    assert meta_rect.train_rect is True
-    assert format_imgsz_text(meta_rect.train_imgsz, rect=meta_rect.train_rect) == "长边 960 (rect 矩形训练)"
-    assert format_imgsz_text((544, 960), rect=True) == "544×960 (高×宽，rect 矩形训练)"
-    assert "训练输入尺寸: 长边 960 (rect 矩形训练)" in format_weights_metadata_log(meta_rect)
+    meta_inferred = inspect_weights_metadata(pt_file)
+    assert meta_inferred.train_imgsz == (960, 960)
+    assert meta_inferred.train_rect is True
+    assert meta_inferred.train_rect_imgsz == (576, 960)
+    assert meta_inferred.effective_train_imgsz == (576, 960)
+    assert (
+        format_imgsz_text(
+            meta_inferred.train_imgsz,
+            rect=meta_inferred.train_rect,
+            rect_imgsz=meta_inferred.train_rect_imgsz,
+        )
+        == "576×960 (高×宽，rect 矩形训练，长边 960)"
+    )
+    assert (
+        "训练输入尺寸: 576×960 (高×宽，rect 矩形训练，长边 960)"
+        in format_weights_metadata_log(meta_inferred)
+    )
 
-    # train_args 显式为 False 时不应误回退到 model.args 的 True
+    # 未显式指定 imgsz 导出时自动沿用推导出的主导矩形 576×960
+    default_kw, _ = build_export_kwargs(
+        ExportConfig(weights_path=pt_file, export_format="onnx", imgsz=None, nms=False),
+        metadata=meta_inferred,
+    )
+    assert default_kw["imgsz"] == [576, 960]
+
+    # 2) 无 train.cache 时自动降级读取图像文件头，且在权重原 data 路径失效时回退调用方传入的 data_yaml
+    cache_path.unlink()
+    for idx in range(4):
+        Image.new("RGB", (1368, 800)).save(img_dir / f"sample_{idx}.png")
+    fake_ckpt_stale = {
+        "ema": fake_model,
+        "train_args": {
+            "imgsz": 960,
+            "task": "detect",
+            "rect": True,
+            "batch": 2,
+            "data": str(tmp_path / "missing_data.yaml"),
+        },
+    }
+    fake_tasks_mod.torch_safe_load = lambda _p: (fake_ckpt_stale, str(pt_file))  # type: ignore[attr-defined]
+    meta_no_data = inspect_weights_metadata(pt_file)
+    assert meta_no_data.train_rect is True
+    assert meta_no_data.train_rect_imgsz is None
+    assert meta_no_data.effective_train_imgsz == (960, 960)
+    assert (
+        format_imgsz_text(meta_no_data.train_imgsz, rect=meta_no_data.train_rect)
+        == "长边 960 (rect 矩形训练)"
+    )
+
+    meta_fallback = inspect_weights_metadata(pt_file, data_yaml=data_yaml)
+    assert meta_fallback.train_rect_imgsz == (576, 960)
+
+    # 3) 多宽高比混训（横屏与竖屏各半）不存在主导矩形时，train_rect_imgsz 保持 None
+    mixed_dir = tmp_path / "ds_mixed"
+    mixed_img_dir = mixed_dir / "images" / "train"
+    mixed_img_dir.mkdir(parents=True)
+    for idx in range(4):
+        Image.new("RGB", (1368, 800)).save(mixed_img_dir / f"w_{idx}.png")
+        Image.new("RGB", (800, 1368)).save(mixed_img_dir / f"h_{idx}.png")
+    mixed_yaml = mixed_dir / "data.yaml"
+    mixed_yaml.write_text(
+        f"path: {mixed_dir.as_posix()}\ntrain: images/train\nval: images/train\nnames: [a]\n",
+        encoding="utf-8",
+    )
+    meta_mixed = inspect_weights_metadata(pt_file, data_yaml=mixed_yaml)
+    assert meta_mixed.train_rect is True
+    assert meta_mixed.train_rect_imgsz is None
+    assert format_imgsz_text((544, 960), rect=True) == "544×960 (高×宽，rect 矩形训练)"
+    assert "训练输入尺寸: 长边 960 (rect 矩形训练)" in format_weights_metadata_log(meta_mixed)
+
+    # 4) train_args 显式为 False 时不应误回退到 model.args 的 True
     fake_model_true = types.SimpleNamespace(
         names={0: "player"},
         args={"imgsz": 960, "rect": True},
@@ -1990,9 +2086,10 @@ def test_rect_train_metadata_parsing_and_export_io_warnings(
     )
     meta_square = inspect_weights_metadata(pt_file)
     assert meta_square.train_rect is False
+    assert meta_square.train_rect_imgsz is None
     assert format_imgsz_text(meta_square.train_imgsz, rect=meta_square.train_rect) == "960×960"
 
-    # rect=True 权重导出长边为 960 的矩形（横屏 576×960 或竖屏 960×576）不应触发不一致告警
+    # 5) rect=True 权重导出长边为 960 的矩形（横屏 576×960 或竖屏 960×576）不应触发不一致告警
     for matching_sz in ((576, 960), (960, 576), (960, 960)):
         cfg_ok = ExportConfig(
             weights_path=pt_file,
@@ -2000,18 +2097,19 @@ def test_rect_train_metadata_parsing_and_export_io_warnings(
             imgsz=matching_sz,
             nms=False,
         )
-        _, warns_ok = describe_export_io(cfg_ok, metadata=meta_rect)
+        _, warns_ok = describe_export_io(cfg_ok, metadata=meta_inferred)
         assert not warns_ok
 
-    # rect=True 权重导出长边偏离 960 时（如 384×640 或 640×640）应明确提示长边基准不一致
-    cfg_bad_rect = ExportConfig(
-        weights_path=pt_file,
-        export_format="onnx",
-        imgsz=(384, 640),
-        nms=False,
-    )
-    _, warns_bad = describe_export_io(cfg_bad_rect, metadata=meta_rect)
-    assert any("长边 (640)" in w and "长边基准 (960) 不一致" in w for w in warns_bad)
+    # rect=True 权重导出长边偏离 960 时（如 576×576 或 384×640）应明确提示长边基准不一致
+    for bad_sz, bad_long in (((384, 640), 640), ((576, 576), 576)):
+        cfg_bad_rect = ExportConfig(
+            weights_path=pt_file,
+            export_format="onnx",
+            imgsz=bad_sz,
+            nms=False,
+        )
+        _, warns_bad = describe_export_io(cfg_bad_rect, metadata=meta_inferred)
+        assert any(f"长边 ({bad_long})" in w and "长边基准 (960) 不一致" in w for w in warns_bad)
 
     # 非 rect 方形权重导出 576×960 仍应保持原有的训练尺寸不一致提示
     cfg_square_mismatch = ExportConfig(
@@ -2027,14 +2125,19 @@ def test_rect_train_metadata_parsing_and_export_io_warnings(
 def test_eval_tab_rect_trained_weights_display_and_export_hints(
     qt_app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证 `EvalTab` 加载 `rect=True` 权重时的尺寸标注、日志提示及矩形导出不误报行为。"""
+    """验证 `EvalTab` 对 `rect=True` 权重自动同步主导矩形尺寸、「用训练尺寸」及「对齐导出参数」联动。"""
     pt_file = tmp_path / "rect_best.pt"
     pt_file.write_bytes(b"pt")
+    fallback_yaml = tmp_path / "data.yaml"
+    fallback_yaml.write_text("names: [player]\n", encoding="utf-8")
 
     inspect_workers: list[_StubWeightsInspectWorker] = []
 
-    def _make_inspect(path: Path, request_id: int = 0) -> _StubWeightsInspectWorker:
+    def _make_inspect(
+        path: Path, request_id: int = 0, data_yaml: Path | None = None
+    ) -> _StubWeightsInspectWorker:
         w = _StubWeightsInspectWorker(path, request_id=request_id)
+        w.data_yaml = data_yaml  # type: ignore[attr-defined]
         inspect_workers.append(w)
         return w
 
@@ -2042,41 +2145,101 @@ def test_eval_tab_rect_trained_weights_display_and_export_hints(
 
     tab = EvalTab(workspace_root=tmp_path, device_info=_make_device_info(has_gpu=True))
     try:
-        tab.set_weights_and_yaml(str(pt_file), "")
+        # 1) 场景 A：已推导出主导矩形尺寸 576×960，加载后自动同步导出为 576×960 且解除方形联动
+        tab.set_weights_and_yaml(str(pt_file), str(fallback_yaml))
         qt_app.processEvents()
         assert len(inspect_workers) == 1
+        assert inspect_workers[0].data_yaml == fallback_yaml  # type: ignore[attr-defined]
 
-        meta_rect = WeightsMetadata(
+        meta_inferred = WeightsMetadata(
             weights_path=pt_file,
             task="detect",
             train_imgsz=(960, 960),
             train_rect=True,
+            train_rect_imgsz=(576, 960),
             class_names=((0, "player"), (1, "monster"), (2, "loot")),
             supports_end2end=True,
             one2many_available=True,
         )
-        inspect_workers[0].complete_with(meta_rect)
+        inspect_workers[0].complete_with(meta_inferred)
         qt_app.processEvents()
 
         assert tab.imgsz_spin.value() == 960
-        assert "长边 960（rect 矩形训练，已同步）" in tab.weights_info_label.text()
-        assert "长边 960 (rect 矩形训练)" in tab.weights_info_label.toolTip()
-        assert "长边 960 (rect 矩形训练)" in tab.log_box.toPlainText()
-        assert "取消『方形联动』" in tab.log_box.toPlainText()
-
-        # 取消方形联动并设置 576×960 矩形导出：与 rect 长边基准 960 匹配，不报尺寸不一致警告
-        tab.export_square_chk.setChecked(False)
-        tab.export_h_spin.setValue(576)
-        tab.export_w_spin.setValue(960)
-        qt_app.processEvents()
+        assert tab.export_h_spin.value() == 576
+        assert tab.export_w_spin.value() == 960
+        assert tab.export_square_chk.isChecked() is False
+        assert tab.export_w_spin.isEnabled() is True
+        assert "576×960（rect 矩形训练，长边 960，已同步）" in tab.weights_info_label.text()
         assert "(1, 3, 576, 960)" in tab.export_io_label.text()
         assert "不一致" not in tab.export_io_label.text()
 
-        # 改为长边 640 的矩形 384×640：触发长边基准不一致提示
-        tab.export_h_spin.setValue(384)
-        tab.export_w_spin.setValue(640)
+        # 点击「对齐导出参数」：推理同步为 576×960 (高×宽) 固定填充，长边仍保持 960
+        tab.nms_mode_combo.setCurrentIndex(1)  # end2end
+        tab.sync_export_pred_btn.click()
         qt_app.processEvents()
-        assert "长边 (640)" in tab.export_io_label.text()
-        assert "长边基准 (960) 不一致" in tab.export_io_label.text()
+        assert tab.pred_pad_combo.currentData() == "export"
+        assert tab.imgsz_spin.value() == 960
+        assert "576×960" in tab.pred_summary_label.text()
+        assert "输入=576×960 (高×宽)" in tab.log_box.toPlainText()
+
+        # 人为把导出尺寸改为 576×576 并点击「对齐导出参数」，再点「用训练尺寸」：
+        # 应完整恢复导出尺寸为 576×960（解除方形联动）、恢复上方 ImgSz 为 960 并输出反馈日志
+        tab.export_square_chk.setChecked(True)
+        tab.export_h_spin.setValue(576)
+        tab.sync_export_pred_btn.click()
+        qt_app.processEvents()
+        assert tab.export_w_spin.value() == 576
+        assert tab.imgsz_spin.value() == 576
+        assert "长边 (576)" in tab.export_io_label.text()
+
+        tab.sync_train_imgsz_btn.click()
+        qt_app.processEvents()
+        assert tab.export_square_chk.isChecked() is False
+        assert tab.export_h_spin.value() == 576
+        assert tab.export_w_spin.value() == 960
+        assert tab.imgsz_spin.value() == 960
+        assert "不一致" not in tab.export_io_label.text()
+        assert "[用训练尺寸]" in tab.log_box.toPlainText()
+
+        # 2) 场景 B：无法推导出单一矩形的 rect=True 权重，应解除方形联动避免改高时连带改坏宽度
+        pt_multi = tmp_path / "rect_multi.pt"
+        pt_multi.write_bytes(b"pt2")
+        tab.yaml_picker.setText("")
+        tab.set_weights_and_yaml(str(pt_multi), "")
+        qt_app.processEvents()
+        meta_multi = WeightsMetadata(
+            weights_path=pt_multi,
+            task="detect",
+            train_imgsz=(960, 960),
+            train_rect=True,
+            train_rect_imgsz=None,
+            class_names=((0, "player"),),
+            supports_end2end=True,
+            one2many_available=True,
+        )
+        inspect_workers[-1].complete_with(meta_multi)
+        qt_app.processEvents()
+
+        assert tab.imgsz_spin.value() == 960
+        assert tab.export_h_spin.value() == 960
+        assert tab.export_w_spin.value() == 960
+        assert tab.export_square_chk.isChecked() is False
+        assert tab.export_w_spin.isEnabled() is True
+        assert "长边 960（rect 矩形训练，已同步）" in tab.weights_info_label.text()
+
+        # 直接改高度为 576 时宽度保持 960，不会误变为 576×576
+        tab.export_h_spin.setValue(576)
+        qt_app.processEvents()
+        assert tab.export_w_spin.value() == 960
+        assert "(1, 3, 576, 960)" in tab.export_io_label.text()
+        assert "不一致" not in tab.export_io_label.text()
+
+        # 随后填入有效 data.yaml 应自动触发重新探测补全矩形尺寸
+        before_cnt = len(inspect_workers)
+        tab.yaml_picker.setText(str(fallback_yaml))
+        tab._trigger_weights_inspect()
+        qt_app.processEvents()
+        assert len(inspect_workers) == before_cnt + 1
+        assert inspect_workers[-1].data_yaml == fallback_yaml  # type: ignore[attr-defined]
     finally:
         tab.close()

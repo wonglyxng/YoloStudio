@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import sys
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -2597,6 +2598,8 @@ class WeightsMetadata:
         `train_rect`：`.pt` 权重训练时是否开启最小矩形批训练（`train_args["rect"]` / `model.args["rect"]`）；
             为 `True` 时，`train_imgsz` 中的方形值（如 `(960, 960)`）表示长边基准尺寸，实际每个 batch 的短边
             按数据集宽高比对齐步长；已导出模型或未记录该字段时为 `None`。
+        `train_rect_imgsz`：仅当 `train_rect` 为 `True` 且成功结合训练数据集（`data.yaml` 缓存或训练图片尺寸）
+            推导出训练期唯一主导矩形 batch 尺寸时填充，例如 `(576, 960)`；多比例混训或无法定位数据集时为 `None`。
         `class_names`：按类别索引升序排列的 `(类别编号, 类别名称)` 元组，例如 `((0, "person"), (1, "car"))`。
         `strides`：检测头步长元组（像素，默认 `(8, 16, 32)`），用于校验尺寸对齐与估算候选框数量。
         `channels`：模型输入通道数（通常为 `3`）。
@@ -2618,6 +2621,7 @@ class WeightsMetadata:
     task: str = ""
     train_imgsz: tuple[int, int] | None = None
     train_rect: bool | None = None
+    train_rect_imgsz: tuple[int, int] | None = None
     class_names: tuple[tuple[int, str], ...] = ()
     strides: tuple[int, ...] = (8, 16, 32)
     channels: int = 3
@@ -2643,6 +2647,17 @@ class WeightsMetadata:
     def num_classes(self) -> int:
         """返回权重记录的类别总数；未记录类别时返回 `0`。"""
         return len(self.class_names)
+
+    @property
+    def effective_train_imgsz(self) -> tuple[int, int] | None:
+        """返回用于导出默认值与界面同步的实际训练输入尺寸 `(高, 宽)`。
+
+        对开启 `rect=True` 且已推导出唯一主导矩形尺寸的 `.pt` 权重优先返回 `train_rect_imgsz`
+        （如 `(576, 960)`），其余场景返回原始 `train_imgsz`。
+        """
+        if not self.is_exported and self.train_rect is True and self.train_rect_imgsz is not None:
+            return self.train_rect_imgsz
+        return self.train_imgsz
 
 
 @dataclass
@@ -2803,12 +2818,23 @@ def align_imgsz_to_stride(imgsz: tuple[int, int], max_stride: int = 32) -> tuple
     return (aligned_h, aligned_w)
 
 
-def format_imgsz_text(imgsz: tuple[int, int] | None, *, rect: bool | None = None) -> str:
-    """将 `(高, 宽)` 像素元组格式化为简洁中文展示文本；`rect=True` 时标注矩形训练长边基准语义。"""
+def format_imgsz_text(
+    imgsz: tuple[int, int] | None,
+    *,
+    rect: bool | None = None,
+    rect_imgsz: tuple[int, int] | None = None,
+) -> str:
+    """将 `(高, 宽)` 像素元组格式化为简洁中文展示文本；`rect=True` 时标注矩形训练尺寸或长边基准。"""
     if imgsz is None:
         return "未记录"
     h, w = imgsz
     if rect is True:
+        if rect_imgsz is not None:
+            rh, rw = rect_imgsz
+            long_side = max(h, w)
+            if rh != rw:
+                return f"{rh}×{rw} (高×宽，rect 矩形训练，长边 {long_side})"
+            return f"{rh}×{rw} (rect 矩形训练)"
         return f"长边 {h} (rect 矩形训练)" if h == w else f"{h}×{w} (高×宽，rect 矩形训练)"
     return f"{h}×{w}" if h == w else f"{h}×{w} (高×宽)"
 
@@ -3090,13 +3116,254 @@ def _inspect_exported_model_metadata(model_path: Path) -> WeightsMetadata:
     )
 
 
-def inspect_weights_metadata(weights_path: Path) -> WeightsMetadata:
+def _resolve_train_image_sources_from_yaml(data_yaml: Path) -> list[Path]:
+    """从 `data.yaml` 解析训练集图像目录或清单文件路径列表；文件无效时返回空列表。"""
+    if not data_yaml.is_file():
+        return []
+    try:
+        import yaml
+
+        loaded = yaml.safe_load(data_yaml.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(loaded, Mapping):
+        return []
+    raw_train = loaded.get("train")
+    if not raw_train:
+        return []
+
+    raw_root = loaded.get("path")
+    if isinstance(raw_root, str) and raw_root.strip():
+        root_cand = Path(raw_root.strip())
+        base_dir = root_cand if root_cand.is_absolute() else (data_yaml.parent / root_cand)
+    else:
+        base_dir = data_yaml.parent
+
+    if isinstance(raw_train, str):
+        entries: list[object] = [raw_train]
+    elif isinstance(raw_train, Sequence) and not isinstance(raw_train, (bytes, bytearray)):
+        entries = list(raw_train)
+    else:
+        return []
+
+    resolved: list[Path] = []
+    for item in entries:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        cand = Path(item.strip())
+        if not cand.is_absolute():
+            cand = base_dir / cand
+        if cand.exists():
+            resolved.append(cand)
+    return resolved
+
+
+def _candidate_ultralytics_cache_paths(source: Path) -> list[Path]:
+    """根据训练图像目录或清单路径推算 Ultralytics 可能生成的 `.cache` 文件路径。"""
+    candidates: list[Path] = []
+    if source.is_dir():
+        parts = list(source.parts)
+        for idx in range(len(parts) - 1, -1, -1):
+            if parts[idx].lower() == "images":
+                replaced = list(parts)
+                replaced[idx] = "labels"
+                label_dir = Path(*replaced)
+                candidates.append(label_dir.parent / f"{label_dir.name}.cache")
+                break
+        candidates.append(source.parent / f"{source.name}.cache")
+    elif source.is_file():
+        candidates.append(source.with_suffix(".cache"))
+    return candidates
+
+
+def _read_shapes_from_ultralytics_cache(cache_path: Path) -> list[tuple[int, int]]:
+    """只读读取 Ultralytics `.cache` 缓存中保存的训练图像 `(高, 宽)` 列表；失败时返回空列表。"""
+    if not cache_path.is_file():
+        return []
+    try:
+        loaded = np.load(str(cache_path), allow_pickle=True)
+        payload = loaded.item() if hasattr(loaded, "item") else loaded
+    except Exception:
+        return []
+    if not isinstance(payload, Mapping):
+        return []
+    raw_labels = payload.get("labels")
+    if not isinstance(raw_labels, Sequence) or isinstance(raw_labels, (str, bytes)):
+        return []
+    shapes: list[tuple[int, int]] = []
+    for item in raw_labels:
+        if not isinstance(item, Mapping):
+            continue
+        pair = _extract_imgsz_pair(item.get("shape"))
+        if pair is not None:
+            shapes.append(pair)
+    return shapes
+
+
+def _read_shapes_from_image_source(source: Path, *, max_samples: int = 512) -> list[tuple[int, int]]:
+    """通过只读图像文件头收集训练源的 `(高, 宽)` 尺寸列表（超量时均匀采样以控制耗时）。"""
+    image_exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+    files: list[Path] = []
+    if source.is_dir():
+        files = sorted(
+            p for p in source.rglob("*") if p.is_file() and p.suffix.lower() in image_exts
+        )
+    elif source.is_file() and source.suffix.lower() == ".txt":
+        try:
+            lines = source.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            lines = []
+        for line in lines:
+            text = line.strip()
+            if not text:
+                continue
+            cand = Path(text)
+            if not cand.is_absolute():
+                cand = source.parent / cand
+            if cand.is_file():
+                files.append(cand)
+    if not files:
+        return []
+    if len(files) > max_samples:
+        step = len(files) / max_samples
+        files = [files[int(i * step)] for i in range(max_samples)]
+
+    try:
+        from PIL import Image
+    except Exception:
+        Image = None  # type: ignore[assignment]
+
+    shapes: list[tuple[int, int]] = []
+    for img_path in files:
+        if Image is not None:
+            try:
+                with Image.open(img_path) as im:
+                    w, h = im.size
+                if h > 0 and w > 0:
+                    shapes.append((int(h), int(w)))
+                continue
+            except Exception:
+                pass
+        try:
+            mat = cv2.imread(str(img_path))
+            if mat is not None and mat.ndim >= 2:
+                h, w = mat.shape[:2]
+                if h > 0 and w > 0:
+                    shapes.append((int(h), int(w)))
+        except Exception:
+            continue
+    return shapes
+
+
+def _compute_dominant_rect_batch_shape(
+    shapes: Sequence[tuple[int, int]],
+    *,
+    imgsz: int,
+    stride: int = 32,
+    batch_size: int = 16,
+    min_dominance: float = 0.9,
+) -> tuple[int, int] | None:
+    """按 Ultralytics `YOLODataset.set_rectangle` 训练公式 (`pad=0.0`) 推导主导矩形 batch `(高, 宽)`。
+
+    当占比最高的 batch 尺寸覆盖至少 `min_dominance`（默认 90%）的训练批次时返回该 `(高, 宽)`；
+    多宽高比混训导致不存在单一主导尺寸时返回 `None`。
+    """
+    ratios = sorted(h / w for h, w in shapes if h > 0 and w > 0)
+    if not ratios or imgsz <= 0:
+        return None
+    eff_stride = max(1, int(stride))
+    eff_batch = max(1, int(batch_size))
+    nb = math.ceil(len(ratios) / eff_batch)
+    counts: Counter[tuple[int, int]] = Counter()
+    for bi in range(nb):
+        chunk = ratios[bi * eff_batch : (bi + 1) * eff_batch]
+        mini, maxi = chunk[0], chunk[-1]
+        if maxi < 1.0:
+            sh_h, sh_w = maxi, 1.0
+        elif mini > 1.0:
+            sh_h, sh_w = 1.0, 1.0 / mini
+        else:
+            sh_h, sh_w = 1.0, 1.0
+        bh = max(eff_stride, int(math.ceil(sh_h * imgsz / eff_stride)) * eff_stride)
+        bw = max(eff_stride, int(math.ceil(sh_w * imgsz / eff_stride)) * eff_stride)
+        counts[(bh, bw)] += 1
+    if not counts:
+        return None
+    top_shape, top_cnt = counts.most_common(1)[0]
+    if top_cnt / nb >= min_dominance:
+        return top_shape
+    return None
+
+
+def _infer_rect_train_imgsz(
+    train_imgsz: tuple[int, int] | None,
+    *,
+    train_rect: bool | None,
+    max_stride: int,
+    train_args: Mapping[str, object],
+    model_args: Mapping[str, object],
+    fallback_data_yaml: Path | None = None,
+) -> tuple[int, int] | None:
+    """为 `rect=True` 矩形训练权重结合训练数据集推导实际使用的主导矩形 `(高, 宽)` 尺寸。
+
+    查找顺序：
+        先检查权重 `train_args["data"]` / `model.args["data"]` 记录的 `data.yaml`，失效时再回退
+        调用方提供的 `fallback_data_yaml`；读取到有效训练集后优先使用 `.cache` 缓存，缺失时只读图像文件头。
+    """
+    if train_rect is not True or train_imgsz is None or train_imgsz[0] != train_imgsz[1]:
+        return None
+
+    yaml_candidates: list[Path] = []
+    for raw_data in (train_args.get("data"), model_args.get("data")):
+        if isinstance(raw_data, (str, Path)) and str(raw_data).strip():
+            cand = Path(str(raw_data).strip())
+            if cand not in yaml_candidates:
+                yaml_candidates.append(cand)
+    if fallback_data_yaml is not None and fallback_data_yaml not in yaml_candidates:
+        yaml_candidates.append(fallback_data_yaml)
+
+    batch_size = (
+        _extract_positive_int(train_args.get("batch"))
+        or _extract_positive_int(model_args.get("batch"))
+        or 16
+    )
+
+    for yaml_path in yaml_candidates:
+        sources = _resolve_train_image_sources_from_yaml(yaml_path)
+        if not sources:
+            continue
+        shapes: list[tuple[int, int]] = []
+        for src in sources:
+            cached_shapes: list[tuple[int, int]] = []
+            for cache_cand in _candidate_ultralytics_cache_paths(src):
+                cached_shapes = _read_shapes_from_ultralytics_cache(cache_cand)
+                if cached_shapes:
+                    break
+            if cached_shapes:
+                shapes.extend(cached_shapes)
+            else:
+                shapes.extend(_read_shapes_from_image_source(src))
+        if shapes:
+            return _compute_dominant_rect_batch_shape(
+                shapes,
+                imgsz=train_imgsz[0],
+                stride=max_stride,
+                batch_size=batch_size,
+            )
+    return None
+
+
+def inspect_weights_metadata(
+    weights_path: Path, *, data_yaml: Path | None = None
+) -> WeightsMetadata:
     """只读解析本地 `.pt` 权重或已导出部署模型（`.onnx` / `.torchscript` / `.engine`）的元数据摘要。
 
     调用条件与失败方式：
         - 要求 `weights_path` 为存在的本地文件，缺失时抛出 `FileNotFoundError`；
         - `.pt` 权重在 CPU 上只读反序列化，已导出模型直接解析内嵌元数据或 ONNX 图头，
           均不占用 GPU 显存且不修改源文件；
+        - 当 `.pt` 权重开启了 `rect=True` 矩形训练时，自动结合权重记录的 `train_args["data"]`
+          （失效时回退可选 `data_yaml`）推导实际主导矩形训练尺寸填入 `train_rect_imgsz`；
         - 若文件损坏或不是有效的模型文件，抛出中文 `ValueError`。
     """
     if not weights_path.is_file():
@@ -3169,6 +3436,14 @@ def inspect_weights_metadata(weights_path: Path) -> WeightsMetadata:
     strides = _extract_strides(
         getattr(model_obj, "stride", None) if model_obj is not None else None
     )
+    train_rect_imgsz = _infer_rect_train_imgsz(
+        train_imgsz,
+        train_rect=train_rect,
+        max_stride=max(strides) if strides else 32,
+        train_args=train_args,
+        model_args=model_args,
+        fallback_data_yaml=data_yaml,
+    )
 
     channels = 3
     if model_obj is not None:
@@ -3200,6 +3475,7 @@ def inspect_weights_metadata(weights_path: Path) -> WeightsMetadata:
         task=task,
         train_imgsz=train_imgsz,
         train_rect=train_rect,
+        train_rect_imgsz=train_rect_imgsz,
         class_names=class_names,
         strides=strides,
         channels=channels,
@@ -3215,7 +3491,9 @@ def format_weights_metadata_log(meta: WeightsMetadata) -> str:
     """将 `.pt` 权重或已导出模型元数据格式化为面向 GUI/CLI 日志区的多行中文摘要。"""
     task_text = meta.task or "未记录"
     imgsz_text = format_imgsz_text(
-        meta.train_imgsz, rect=None if meta.is_exported else meta.train_rect
+        meta.train_imgsz,
+        rect=None if meta.is_exported else meta.train_rect,
+        rect_imgsz=None if meta.is_exported else meta.train_rect_imgsz,
     )
 
     if meta.is_exported:
@@ -3279,11 +3557,11 @@ def _ultralytics_supports_quantize_arg() -> bool:
 def resolve_export_imgsz(
     config: ExportConfig, metadata: WeightsMetadata | None = None
 ) -> tuple[int, int] | None:
-    """解析本次导出应使用的 `(高, 宽)` 像素尺寸；未显式指定时回退为权重训练尺寸。"""
+    """解析本次导出应使用的 `(高, 宽)` 像素尺寸；未显式指定时回退为权重实际训练尺寸。"""
     if config.imgsz is not None:
         return normalize_export_imgsz(config.imgsz)
-    if metadata is not None and metadata.train_imgsz is not None:
-        return metadata.train_imgsz
+    if metadata is not None and metadata.effective_train_imgsz is not None:
+        return metadata.effective_train_imgsz
     return None
 
 
@@ -3811,11 +4089,11 @@ def export_model_with_config(
         if item not in all_warnings:
             all_warnings.append(item)
 
-    if config.imgsz is None and meta is not None and meta.train_imgsz is not None:
+    if config.imgsz is None and meta is not None and meta.effective_train_imgsz is not None:
         all_warnings.insert(
             0,
             f"未显式指定导出尺寸，已自动沿用权重训练尺寸: "
-            f"{format_imgsz_text(meta.train_imgsz, rect=meta.train_rect)}。",
+            f"{format_imgsz_text(meta.train_imgsz, rect=meta.train_rect, rect_imgsz=meta.train_rect_imgsz)}。",
         )
 
     _emit_multiline_log(

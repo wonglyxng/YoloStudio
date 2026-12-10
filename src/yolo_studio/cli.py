@@ -268,10 +268,10 @@ def _cmd_export(args: argparse.Namespace) -> int:
         export_kwargs, build_warnings = build_export_kwargs(cfg, metadata=meta)
         io_summary, io_warnings = describe_export_io(cfg, metadata=meta)
         all_warnings: list[str] = []
-        if cfg.imgsz is None and meta.train_imgsz is not None:
+        if cfg.imgsz is None and meta.effective_train_imgsz is not None:
             all_warnings.append(
                 f"未显式指定 --imgsz，将自动沿用权重训练尺寸: "
-                f"{format_imgsz_text(meta.train_imgsz, rect=meta.train_rect)}。"
+                f"{format_imgsz_text(meta.train_imgsz, rect=meta.train_rect, rect_imgsz=meta.train_rect_imgsz)}。"
             )
         for item in [*build_warnings, *io_warnings]:
             if item not in all_warnings:

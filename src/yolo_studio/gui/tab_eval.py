@@ -144,7 +144,7 @@ def _show_class_order_dialog(parent: QWidget, meta: WeightsMetadata) -> None:
         summary_text = (
             f"权重文件：{meta.weights_path.name}\n"
             f"任务类型：{meta.task or '未记录'}  |  "
-            f"训练输入尺寸：{format_imgsz_text(meta.train_imgsz, rect=meta.train_rect)}  |  "
+            f"训练输入尺寸：{format_imgsz_text(meta.train_imgsz, rect=meta.train_rect, rect_imgsz=meta.train_rect_imgsz)}  |  "
             f"类别总数：{meta.num_classes}\n"
             f"检测头能力：{head_desc}"
         )
@@ -973,6 +973,7 @@ class EvalTab(QWidget):
 
         # 信号与槽连接
         self.weights_picker.textChanged.connect(self._on_weights_text_changed)
+        self.yaml_picker.textChanged.connect(self._on_yaml_text_changed)
         self.view_classes_btn.clicked.connect(self._on_view_classes)
         self.imgsz_spin.valueChanged.connect(self._on_eval_param_changed)
         self.eval_head_combo.currentIndexChanged.connect(self._on_eval_param_changed)
@@ -1055,6 +1056,22 @@ class EvalTab(QWidget):
         self._refresh_eval_controls_state()
         self._inspect_timer.start()
 
+    def _on_yaml_text_changed(self, text: str) -> None:
+        """当已加载 `rect=True` 权重尚未推导出具体矩形尺寸时，填入有效 `data.yaml` 自动补全探测。"""
+        meta = self._weights_metadata
+        if (
+            meta is None
+            or meta.is_exported
+            or meta.train_rect is not True
+            or meta.train_rect_imgsz is not None
+        ):
+            return
+        raw_yaml = text.strip()
+        if not raw_yaml or not Path(raw_yaml).is_file():
+            return
+        self._inspected_file_sig = None
+        self._inspect_timer.start()
+
     def _clear_weights_metadata(self, message: str, *, color: str = "#666666") -> None:
         self._weights_metadata = None
         self._inspected_file_sig = None
@@ -1108,7 +1125,15 @@ class EvalTab(QWidget):
         if self.inspect_worker is not None and self.inspect_worker.isRunning():
             self._retired_inspect_workers.append(self.inspect_worker)
 
-        worker = WeightsInspectWorker(path, request_id=req_id)
+        raw_yaml = self.yaml_picker.text().strip()
+        fallback_yaml = Path(raw_yaml) if raw_yaml and Path(raw_yaml).is_file() else None
+        if fallback_yaml is not None:
+            try:
+                worker = WeightsInspectWorker(path, request_id=req_id, data_yaml=fallback_yaml)
+            except TypeError:
+                worker = WeightsInspectWorker(path, request_id=req_id)
+        else:
+            worker = WeightsInspectWorker(path, request_id=req_id)
         self.inspect_worker = worker
         worker.finished_metadata.connect(
             lambda rid, meta, file_sig=sig: self._on_weights_inspected(rid, meta, file_sig)
@@ -1121,8 +1146,13 @@ class EvalTab(QWidget):
         if worker in self._retired_inspect_workers:
             self._retired_inspect_workers.remove(worker)
 
-    def _apply_train_imgsz_to_controls(self, train_imgsz: tuple[int, int]) -> None:
-        """将 `.pt` 权重记录的 `(高, 宽)` 同步写入验证/推理 `ImgSz` 与独立导出尺寸控件。"""
+    def _apply_train_imgsz_to_controls(
+        self, train_imgsz: tuple[int, int], *, train_rect: bool | None = None
+    ) -> None:
+        """将 `.pt` 权重解析出的 `(高, 宽)` 同步写入验证/推理 `ImgSz` 与独立导出尺寸控件。
+
+        对 `rect=True` 矩形训练权重始终解除「方形联动」，避免用户手动微调高度或宽度时另一边被连带改写。
+        """
         h, w = train_imgsz
         clamped_val = max(self.imgsz_spin.minimum(), min(self.imgsz_spin.maximum(), max(h, w)))
         self.imgsz_spin.setValue(clamped_val)
@@ -1131,7 +1161,7 @@ class EvalTab(QWidget):
         clamped_w = max(self.export_w_spin.minimum(), min(self.export_w_spin.maximum(), w))
         self._syncing_export_dims = True
         try:
-            is_square = clamped_h == clamped_w
+            is_square = (clamped_h == clamped_w) and (train_rect is not True)
             self.export_square_chk.setChecked(is_square)
             self.export_h_spin.setValue(clamped_h)
             self.export_w_spin.setValue(clamped_w)
@@ -1209,20 +1239,35 @@ class EvalTab(QWidget):
             self._last_pt_weights_path = meta.weights_path
             preserve_export = self._preserve_export_dims_once
             self._preserve_export_dims_once = False
-            if meta.train_imgsz is not None:
+            effective_sz = meta.effective_train_imgsz
+            if meta.train_imgsz is not None and effective_sz is not None:
                 h, w = meta.train_imgsz
                 if preserve_export:
                     clamped_val = max(
-                        self.imgsz_spin.minimum(), min(self.imgsz_spin.maximum(), max(h, w))
+                        self.imgsz_spin.minimum(),
+                        min(self.imgsz_spin.maximum(), max(effective_sz)),
                     )
                     self.imgsz_spin.setValue(clamped_val)
                 else:
-                    self._apply_train_imgsz_to_controls(meta.train_imgsz)
-                size_text = format_imgsz_text(meta.train_imgsz, rect=meta.train_rect)
+                    self._apply_train_imgsz_to_controls(effective_sz, train_rect=meta.train_rect)
+                size_text = format_imgsz_text(
+                    meta.train_imgsz, rect=meta.train_rect, rect_imgsz=meta.train_rect_imgsz
+                )
                 self.sync_train_imgsz_btn.setEnabled(True)
-                if meta.train_rect is True and h == w:
+                if meta.train_rect is True and meta.train_rect_imgsz is not None:
+                    rh, rw = meta.train_rect_imgsz
+                    long_side = max(h, w)
                     self.sync_train_imgsz_btn.setToolTip(
-                        f"一键恢复导出尺寸为权重训练长边基准: {h}×{w}（rect 矩形训练权重可按画面比例自定义高×宽）"
+                        f"一键恢复导出尺寸为权重实际矩形训练尺寸: {size_text}"
+                    )
+                    info_size_text = (
+                        f"{rh}×{rw}（rect 矩形训练，长边 {long_side}，已同步）"
+                        if rh != rw
+                        else f"{rh}×{rw}（rect 矩形训练，已同步）"
+                    )
+                elif meta.train_rect is True and h == w:
+                    self.sync_train_imgsz_btn.setToolTip(
+                        f"一键恢复导出尺寸为权重训练长边基准: {h}×{w}（已解除方形联动，可直接改高或宽）"
                     )
                     info_size_text = f"长边 {h}（rect 矩形训练，已同步）"
                 elif meta.train_rect is True:
@@ -1246,7 +1291,7 @@ class EvalTab(QWidget):
             tooltip_lines = [
                 f"权重文件: {meta.weights_path.name}",
                 f"任务类型: {meta.task or '未记录'}",
-                f"训练输入尺寸: {format_imgsz_text(meta.train_imgsz, rect=meta.train_rect)}",
+                f"训练输入尺寸: {format_imgsz_text(meta.train_imgsz, rect=meta.train_rect, rect_imgsz=meta.train_rect_imgsz)}",
                 f"类别总数: {meta.num_classes}",
                 "完整类别顺序:",
                 format_class_order_lines(meta.class_names),
@@ -1254,17 +1299,24 @@ class EvalTab(QWidget):
             self.weights_info_label.setToolTip("\n".join(tooltip_lines))
 
             self._append_log(format_weights_metadata_log(meta))
-            if meta.train_imgsz is not None:
+            if meta.train_imgsz is not None and effective_sz is not None:
                 h, w = meta.train_imgsz
-                sync_size_text = format_imgsz_text(meta.train_imgsz, rect=meta.train_rect)
+                sync_size_text = format_imgsz_text(
+                    meta.train_imgsz, rect=meta.train_rect, rect_imgsz=meta.train_rect_imgsz
+                )
                 if preserve_export:
                     self._append_log(
                         f"  [切回权重] 已保留下方自定义导出尺寸；验证/推理尺寸同步为: {sync_size_text}"
                     )
+                elif meta.train_rect is True and meta.train_rect_imgsz is not None:
+                    self._append_log(
+                        f"  [自动同步] 已将验证/推理长边设为 {max(effective_sz)}，"
+                        f"导出尺寸同步为权重实际矩形训练尺寸: {format_imgsz_text(effective_sz)}"
+                    )
                 elif meta.train_rect is True and h == w:
                     self._append_log(
                         f"  [自动同步] 已将验证/推理尺寸与导出基准同步为权重训练尺寸: {sync_size_text}"
-                        f"（静态导出可取消『方形联动』按画面比例设为矩形高×宽，保持长边 {h}）"
+                        f"（已解除『方形联动』，可直接按画面比例修改高或宽并保持长边 {h}）"
                     )
                 else:
                     self._append_log(
@@ -1289,26 +1341,40 @@ class EvalTab(QWidget):
             _show_class_order_dialog(self, self._weights_metadata)
 
     def _on_sync_train_imgsz(self) -> None:
-        """一键将导出尺寸恢复为当前 `.pt` 权重记录的训练尺寸。"""
-        if (
-            self._weights_metadata is None
-            or self._weights_metadata.is_exported
-            or self._weights_metadata.train_imgsz is None
-        ):
+        """一键将导出尺寸恢复为当前 `.pt` 权重解析出的实际训练尺寸（`rect=True` 优先恢复主导矩形尺寸）。"""
+        meta = self._weights_metadata
+        if meta is None or meta.is_exported or meta.effective_train_imgsz is None:
             return
-        h, w = self._weights_metadata.train_imgsz
+        h, w = meta.effective_train_imgsz
         clamped_h = max(self.export_h_spin.minimum(), min(self.export_h_spin.maximum(), h))
         clamped_w = max(self.export_w_spin.minimum(), min(self.export_w_spin.maximum(), w))
         self._syncing_export_dims = True
         try:
-            is_square = clamped_h == clamped_w
+            is_square = (clamped_h == clamped_w) and (meta.train_rect is not True)
             self.export_square_chk.setChecked(is_square)
             self.export_h_spin.setValue(clamped_h)
             self.export_w_spin.setValue(clamped_w)
             self.export_w_spin.setEnabled(not is_square)
         finally:
             self._syncing_export_dims = False
+
+        # 若推理测试正处于「按导出尺寸固定填充」，一并恢复上方验证/推理长边避免残留旧对齐值
+        if str(self.pred_pad_combo.currentData() or "") == "export":
+            clamped_val = max(
+                self.imgsz_spin.minimum(),
+                min(self.imgsz_spin.maximum(), max(clamped_h, clamped_w)),
+            )
+            self._syncing_eval_controls = True
+            try:
+                self.imgsz_spin.setValue(clamped_val)
+            finally:
+                self._syncing_eval_controls = False
+
         self._refresh_export_io_preview()
+        size_text = format_imgsz_text(
+            meta.train_imgsz, rect=meta.train_rect, rect_imgsz=meta.train_rect_imgsz
+        )
+        self._append_log(f"[用训练尺寸] 导出尺寸已恢复为权重训练尺寸: {size_text}。")
 
     def _on_eval_param_changed(self, *_args: object) -> None:
         """检测头、尺寸、填充方式或阈值变化后刷新推理联动防呆与实际参数摘要。"""
@@ -1754,7 +1820,10 @@ class EvalTab(QWidget):
             else (int(imgsz_val), int(imgsz_val))  # type: ignore[arg-type]
         )
         head_label = "end2end (one2one 无 NMS)" if params["nms"] is False else "one2many (外部 NMS)"
-        pad_label = "最小矩形 (rect=True)" if params["rect"] else "固定尺寸填充 (rect=False)"
+        if str(params.get("preprocess_mode") or "") == "stretch":
+            pad_label = "直接拉伸 Stretch (rect=False)"
+        else:
+            pad_label = "最小矩形 (rect=True)" if params["rect"] else "固定尺寸填充 (rect=False)"
         self._append_log(
             f"[对齐导出] 推理测试已同步下方导出配置：检测头={head_label}，"
             f"输入={format_imgsz_text(size_pair)}，{pad_label}。"
@@ -2025,13 +2094,13 @@ class EvalTab(QWidget):
         self._on_export_format_changed()
 
     def set_weights_and_yaml(self, weights_path: str, yaml_path: str) -> None:
-        """跨页写入：同步更新待评估模型与 `data.yaml` 路径，并立即触发模型元数据探测。"""
+        """跨页写入：先同步 `data.yaml` 供矩形训练尺寸兜底推导，再更新模型路径并立即触发探测。"""
+        if yaml_path:
+            self.yaml_picker.setText(yaml_path)
         if weights_path:
             self._preserve_export_dims_once = False
             self.weights_picker.setText(weights_path)
             self._trigger_weights_inspect()
-        if yaml_path:
-            self.yaml_picker.setText(yaml_path)
 
     def _on_pick_file(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(
