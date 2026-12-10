@@ -270,7 +270,8 @@ def _cmd_export(args: argparse.Namespace) -> int:
         all_warnings: list[str] = []
         if cfg.imgsz is None and meta.train_imgsz is not None:
             all_warnings.append(
-                f"未显式指定 --imgsz，将自动沿用权重训练尺寸: {format_imgsz_text(meta.train_imgsz)}。"
+                f"未显式指定 --imgsz，将自动沿用权重训练尺寸: "
+                f"{format_imgsz_text(meta.train_imgsz, rect=meta.train_rect)}。"
             )
         for item in [*build_warnings, *io_warnings]:
             if item not in all_warnings:

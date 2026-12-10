@@ -144,7 +144,7 @@ def _show_class_order_dialog(parent: QWidget, meta: WeightsMetadata) -> None:
         summary_text = (
             f"权重文件：{meta.weights_path.name}\n"
             f"任务类型：{meta.task or '未记录'}  |  "
-            f"训练输入尺寸：{format_imgsz_text(meta.train_imgsz)}  |  "
+            f"训练输入尺寸：{format_imgsz_text(meta.train_imgsz, rect=meta.train_rect)}  |  "
             f"类别总数：{meta.num_classes}\n"
             f"检测头能力：{head_desc}"
         )
@@ -1210,19 +1210,29 @@ class EvalTab(QWidget):
             preserve_export = self._preserve_export_dims_once
             self._preserve_export_dims_once = False
             if meta.train_imgsz is not None:
+                h, w = meta.train_imgsz
                 if preserve_export:
-                    h, w = meta.train_imgsz
                     clamped_val = max(
                         self.imgsz_spin.minimum(), min(self.imgsz_spin.maximum(), max(h, w))
                     )
                     self.imgsz_spin.setValue(clamped_val)
                 else:
                     self._apply_train_imgsz_to_controls(meta.train_imgsz)
-                size_text = format_imgsz_text(meta.train_imgsz)
+                size_text = format_imgsz_text(meta.train_imgsz, rect=meta.train_rect)
                 self.sync_train_imgsz_btn.setEnabled(True)
-                self.sync_train_imgsz_btn.setToolTip(f"一键恢复导出尺寸为权重训练尺寸: {size_text}")
+                if meta.train_rect is True and h == w:
+                    self.sync_train_imgsz_btn.setToolTip(
+                        f"一键恢复导出尺寸为权重训练长边基准: {h}×{w}（rect 矩形训练权重可按画面比例自定义高×宽）"
+                    )
+                    info_size_text = f"长边 {h}（rect 矩形训练，已同步）"
+                elif meta.train_rect is True:
+                    self.sync_train_imgsz_btn.setToolTip(f"一键恢复导出尺寸为权重训练尺寸: {size_text}")
+                    info_size_text = f"{h}×{w}（高×宽，rect 矩形训练，已同步）"
+                else:
+                    self.sync_train_imgsz_btn.setToolTip(f"一键恢复导出尺寸为权重训练尺寸: {size_text}")
+                    info_size_text = f"{size_text}（已自动同步）"
                 self.weights_info_label.setText(
-                    f"训练尺寸: {size_text}（已自动同步） | 类别({meta.num_classes}): {cls_brief}"
+                    f"训练尺寸: {info_size_text} | 类别({meta.num_classes}): {cls_brief}"
                 )
                 self.weights_info_label.setStyleSheet("color: #1f7a1f; font-weight: 500;")
             else:
@@ -1236,7 +1246,7 @@ class EvalTab(QWidget):
             tooltip_lines = [
                 f"权重文件: {meta.weights_path.name}",
                 f"任务类型: {meta.task or '未记录'}",
-                f"训练输入尺寸: {format_imgsz_text(meta.train_imgsz)}",
+                f"训练输入尺寸: {format_imgsz_text(meta.train_imgsz, rect=meta.train_rect)}",
                 f"类别总数: {meta.num_classes}",
                 "完整类别顺序:",
                 format_class_order_lines(meta.class_names),
@@ -1245,13 +1255,20 @@ class EvalTab(QWidget):
 
             self._append_log(format_weights_metadata_log(meta))
             if meta.train_imgsz is not None:
+                h, w = meta.train_imgsz
+                sync_size_text = format_imgsz_text(meta.train_imgsz, rect=meta.train_rect)
                 if preserve_export:
                     self._append_log(
-                        f"  [切回权重] 已保留下方自定义导出尺寸；验证/推理尺寸同步为: {format_imgsz_text(meta.train_imgsz)}"
+                        f"  [切回权重] 已保留下方自定义导出尺寸；验证/推理尺寸同步为: {sync_size_text}"
+                    )
+                elif meta.train_rect is True and h == w:
+                    self._append_log(
+                        f"  [自动同步] 已将验证/推理尺寸与导出基准同步为权重训练尺寸: {sync_size_text}"
+                        f"（静态导出可取消『方形联动』按画面比例设为矩形高×宽，保持长边 {h}）"
                     )
                 else:
                     self._append_log(
-                        f"  [自动同步] 已将验证/推理尺寸与导出尺寸同步为权重训练尺寸: {format_imgsz_text(meta.train_imgsz)}"
+                        f"  [自动同步] 已将验证/推理尺寸与导出尺寸同步为权重训练尺寸: {sync_size_text}"
                     )
             else:
                 self._append_log(

@@ -2594,6 +2594,9 @@ class WeightsMetadata:
         `task`：任务类型（如 `"detect"`、`"segment"`、`"pose"`、`"obb"`、`"classify"`），缺失时为空字符串。
         `train_imgsz`：`.pt` 权重的训练输入尺寸或已导出模型的导出输入尺寸 `(高, 宽)` 像素元组；
             单边整数（如 `960`）规范为 `(960, 960)`，未记录有效尺寸时为 `None`。
+        `train_rect`：`.pt` 权重训练时是否开启最小矩形批训练（`train_args["rect"]` / `model.args["rect"]`）；
+            为 `True` 时，`train_imgsz` 中的方形值（如 `(960, 960)`）表示长边基准尺寸，实际每个 batch 的短边
+            按数据集宽高比对齐步长；已导出模型或未记录该字段时为 `None`。
         `class_names`：按类别索引升序排列的 `(类别编号, 类别名称)` 元组，例如 `((0, "person"), (1, "car"))`。
         `strides`：检测头步长元组（像素，默认 `(8, 16, 32)`），用于校验尺寸对齐与估算候选框数量。
         `channels`：模型输入通道数（通常为 `3`）。
@@ -2614,6 +2617,7 @@ class WeightsMetadata:
     weights_path: Path
     task: str = ""
     train_imgsz: tuple[int, int] | None = None
+    train_rect: bool | None = None
     class_names: tuple[tuple[int, str], ...] = ()
     strides: tuple[int, ...] = (8, 16, 32)
     channels: int = 3
@@ -2727,6 +2731,19 @@ def _extract_positive_int(value: object) -> int | None:
     return None
 
 
+def _extract_optional_bool(value: object) -> bool | None:
+    """将权重配置中的布尔值或 `"true"`/`"false"` 字符串解析为三态布尔；未设置或非法时返回 `None`。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token == "true":
+            return True
+        if token == "false":
+            return False
+    return None
+
+
 def _extract_imgsz_pair(raw: object) -> tuple[int, int] | None:
     """从权重配置字段中提取 `(高, 宽)` 正整数像素元组；无法解析时返回 `None`。"""
     single = _extract_positive_int(raw)
@@ -2786,11 +2803,13 @@ def align_imgsz_to_stride(imgsz: tuple[int, int], max_stride: int = 32) -> tuple
     return (aligned_h, aligned_w)
 
 
-def format_imgsz_text(imgsz: tuple[int, int] | None) -> str:
-    """将 `(高, 宽)` 像素元组格式化为简洁中文展示文本。"""
+def format_imgsz_text(imgsz: tuple[int, int] | None, *, rect: bool | None = None) -> str:
+    """将 `(高, 宽)` 像素元组格式化为简洁中文展示文本；`rect=True` 时标注矩形训练长边基准语义。"""
     if imgsz is None:
         return "未记录"
     h, w = imgsz
+    if rect is True:
+        return f"长边 {h} (rect 矩形训练)" if h == w else f"{h}×{w} (高×宽，rect 矩形训练)"
     return f"{h}×{w}" if h == w else f"{h}×{w} (高×宽)"
 
 
@@ -3131,6 +3150,9 @@ def inspect_weights_metadata(weights_path: Path) -> WeightsMetadata:
     train_imgsz = _extract_imgsz_pair(train_args.get("imgsz")) or _extract_imgsz_pair(
         model_args.get("imgsz")
     )
+    train_rect = _extract_optional_bool(train_args.get("rect"))
+    if train_rect is None:
+        train_rect = _extract_optional_bool(model_args.get("rect"))
     task = str(
         train_args.get("task")
         or model_args.get("task")
@@ -3177,6 +3199,7 @@ def inspect_weights_metadata(weights_path: Path) -> WeightsMetadata:
         weights_path=weights_path,
         task=task,
         train_imgsz=train_imgsz,
+        train_rect=train_rect,
         class_names=class_names,
         strides=strides,
         channels=channels,
@@ -3191,7 +3214,9 @@ def inspect_weights_metadata(weights_path: Path) -> WeightsMetadata:
 def format_weights_metadata_log(meta: WeightsMetadata) -> str:
     """将 `.pt` 权重或已导出模型元数据格式化为面向 GUI/CLI 日志区的多行中文摘要。"""
     task_text = meta.task or "未记录"
-    imgsz_text = format_imgsz_text(meta.train_imgsz)
+    imgsz_text = format_imgsz_text(
+        meta.train_imgsz, rect=None if meta.is_exported else meta.train_rect
+    )
 
     if meta.is_exported:
         fmt_upper = meta.model_format.upper()
@@ -3295,10 +3320,21 @@ def describe_export_io(
         and raw_imgsz is not None
         and raw_imgsz != metadata.train_imgsz
     ):
-        warnings.append(
-            f"当前导出尺寸 {format_imgsz_text(raw_imgsz)} 与权重训练尺寸 "
-            f"{format_imgsz_text(metadata.train_imgsz)} 不一致，可能影响目标检测精度。"
-        )
+        th, tw = metadata.train_imgsz
+        # rect=True 矩形训练权重在 .pt 中仅保存长边标量（规范为 (S, S)），实际各 batch 按原图比例缩放短边；
+        # 只要导出尺寸的长边与训练长边基准一致即匹配尺度分布，仅在长边偏离时提示精度风险。
+        if metadata.train_rect is True and th == tw:
+            export_long = max(raw_imgsz)
+            if export_long != th:
+                warnings.append(
+                    f"当前导出尺寸 {format_imgsz_text(raw_imgsz)} 的长边 ({export_long}) 与权重 "
+                    f"rect 矩形训练长边基准 ({th}) 不一致，可能影响目标检测精度。"
+                )
+        else:
+            warnings.append(
+                f"当前导出尺寸 {format_imgsz_text(raw_imgsz)} 与权重训练尺寸 "
+                f"{format_imgsz_text(metadata.train_imgsz)} 不一致，可能影响目标检测精度。"
+            )
 
     export_device = "cpu" if fmt == "onnx" else str(config.device).strip() or "0"
     effective_fp16 = bool(config.half) and export_device.lower() != "cpu"
@@ -3777,7 +3813,9 @@ def export_model_with_config(
 
     if config.imgsz is None and meta is not None and meta.train_imgsz is not None:
         all_warnings.insert(
-            0, f"未显式指定导出尺寸，已自动沿用权重训练尺寸: {format_imgsz_text(meta.train_imgsz)}。"
+            0,
+            f"未显式指定导出尺寸，已自动沿用权重训练尺寸: "
+            f"{format_imgsz_text(meta.train_imgsz, rect=meta.train_rect)}。",
         )
 
     _emit_multiline_log(
