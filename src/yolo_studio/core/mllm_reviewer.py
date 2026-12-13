@@ -43,6 +43,7 @@ from PIL import Image
 from pydantic import BaseModel, Field, field_validator
 
 from yolo_studio.core.dataset_converter import (
+    DISCARDED_SUBDIR_NAME,
     find_images,
     resolve_label_file,
     stem_collisions,
@@ -3553,7 +3554,7 @@ def _deserialize_candidate_box(raw: dict[str, object], fallback_id: int = 0) -> 
 def collect_review_images(
     images_dir: Path, recursive: bool = False, output_dir: Path | None = None
 ) -> list[Path]:
-    """返回本次智能标注的输入图片列表（只读）；递归时跳过位于输入目录内部的输出目录。
+    """返回本次智能标注的输入图片列表（只读）；递归时跳过 `_discarded` 隔离区及位于输入目录内部的输出目录。
 
     设计原因：
         递归扫描且 `output_dir` 位于 `images_dir` 内部（如 `raw_frames/smart_labeled/`）时，
@@ -3888,11 +3889,26 @@ def run_mllm_review(
     images = collect_review_images(
         config.images_dir, recursive=config.recursive, output_dir=config.output_dir
     )
-    if config.recursive and log_callback:
-        skipped = len(find_images(config.images_dir, recursive=True)) - len(images)
-        if skipped > 0:
-            log_callback(f"输出目录位于输入目录内部，已跳过其中 {skipped} 张上一轮结果图片，避免重复处理。")
+    discarded_skipped = 0
+    if config.recursive:
+        active_all = find_images(config.images_dir, recursive=True, ignore_discarded=True)
+        raw_all = find_images(config.images_dir, recursive=True, ignore_discarded=False)
+        discarded_skipped = max(0, len(raw_all) - len(active_all))
+        if log_callback:
+            if discarded_skipped > 0:
+                log_callback(
+                    f"已自动忽略 {DISCARDED_SUBDIR_NAME} 隔离区中的 {discarded_skipped} 张已剔除图片。"
+                )
+            skipped = len(active_all) - len(images)
+            if skipped > 0:
+                log_callback(
+                    f"输出目录位于输入目录内部，已跳过其中 {skipped} 张上一轮结果图片，避免重复处理。"
+                )
     if not images:
+        if discarded_skipped > 0:
+            raise ValueError(
+                f"未在目录中找到有效图片（另有 {discarded_skipped} 张位于 {DISCARDED_SUBDIR_NAME} 隔离区）: {config.images_dir}"
+            )
         raise ValueError(f"未在目录中找到任何图片: {config.images_dir}")
 
     total_discovered = len(images)

@@ -18,14 +18,16 @@ import copy
 import hashlib
 import json
 import os
+import shutil
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
 
-from yolo_studio.core.dataset_converter import find_images
+from yolo_studio.core.dataset_converter import DISCARDED_SUBDIR_NAME, find_images
 
 # 默认输出格式版本号，与现有 LabelMe / X-AnyLabeling 工具链保持完全兼容
 ANNOTATION_JSON_VERSION = "2.4.4"
@@ -559,10 +561,262 @@ def inspect_image_status(image_path: Path) -> ImageStatusSummary:
 
 
 def scan_labeling_directory(directory: Path, *, recursive: bool = True) -> list[Path]:
-    """扫描待标注目录中的所有图片（默认递归子目录，排序稳定，与数据集准备页保持一致）。"""
+    """扫描待标注目录中的所有有效图片（默认递归子目录并自动忽略 `_discarded` 隔离区，排序稳定）。"""
     if not directory.is_dir():
         return []
-    return find_images(directory.resolve(), recursive=recursive)
+    return find_images(directory.resolve(), recursive=recursive, ignore_discarded=True)
+
+
+@dataclass(frozen=True)
+class DiscardedFileEntry:
+    """单张软剔除至 `_discarded/` 隔离区的图片及其随行 `.json` 标注迁移记录。
+
+    字段说明：
+        `original_image`：剔除前的原图绝对路径。
+        `discarded_image`：移入隔离区后的图片绝对路径（目标存在重名时带序号后缀）。
+        `original_annotation`：随行同名 `.json` 的原绝对路径；未标注图片无 `.json` 时为 `None`。
+        `discarded_annotation`：随行 `.json` 在隔离区中的绝对路径；无 `.json` 时为 `None`。
+    """
+
+    original_image: Path
+    discarded_image: Path
+    original_annotation: Path | None = None
+    discarded_annotation: Path | None = None
+
+
+@dataclass
+class DiscardBatchRecord:
+    """单次（单图或多选批量）软剔除操作的可撤销批次记录。
+
+    字段说明：
+        `root_dir`：本次剔除所属的工作台根目录（隔离目录位于 `root_dir / subdir_name`）。
+        `subdir_name`：隔离目录名称，默认 `DISCARDED_SUBDIR_NAME` (`_discarded`)。
+        `entries`：成功移入隔离区的成对迁移条目（按操作顺序排列）。
+        `failed`：移动失败的 `(图片路径, 中文错误原因)` 列表。
+    """
+
+    root_dir: Path
+    subdir_name: str = DISCARDED_SUBDIR_NAME
+    entries: list[DiscardedFileEntry] = field(default_factory=list)
+    failed: list[tuple[Path, str]] = field(default_factory=list)
+
+
+@dataclass
+class RestoreBatchResult:
+    """撤销一次软剔除批次（将图片及随行 `.json` 从隔离区恢复回原路径）的执行结果。"""
+
+    restored_images: list[Path] = field(default_factory=list)
+    failed: list[tuple[Path, str]] = field(default_factory=list)
+
+
+def is_inside_discarded_dir(path: Path, *, subdir_name: str = DISCARDED_SUBDIR_NAME) -> bool:
+    """判断路径本身或其任意祖先目录名是否为隔离目录 `_discarded`（防嵌套剔除）。"""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    return subdir_name in resolved.parts
+
+
+def resolve_discarded_dir(root_dir: Path, *, subdir_name: str = DISCARDED_SUBDIR_NAME) -> Path:
+    """返回工作台根目录对应的隔离目录路径 `root_dir / _discarded`（不自动创建）。"""
+    return root_dir.resolve() / subdir_name
+
+
+def count_discarded_images(root_dir: Path, *, subdir_name: str = DISCARDED_SUBDIR_NAME) -> int:
+    """只读统计根目录隔离区 `_discarded/` 内现有的受支持图片数；目录不存在或本身已在隔离区内返回 `0`。"""
+    if not root_dir.is_dir() or is_inside_discarded_dir(root_dir, subdir_name=subdir_name):
+        return 0
+    discard_root = resolve_discarded_dir(root_dir, subdir_name=subdir_name)
+    if not discard_root.is_dir():
+        return 0
+    try:
+        return len(find_images(discard_root, recursive=True, ignore_discarded=False))
+    except OSError:
+        return 0
+
+
+def _allocate_discard_pair_paths(
+    target_dir: Path, stem: str, img_suffix: str, *, with_json: bool
+) -> tuple[Path, Path | None]:
+    """在隔离目标目录内分配不与现有文件冲突的图片（及成对 `.json`）路径。"""
+    idx = 1
+    while True:
+        cand_stem = stem if idx == 1 else f"{stem}_{idx}"
+        cand_img = target_dir / f"{cand_stem}{img_suffix}"
+        cand_json = (target_dir / f"{cand_stem}.json") if with_json else None
+        img_taken = cand_img.exists()
+        json_taken = cand_json is not None and cand_json.exists()
+        if not img_taken and not json_taken:
+            return cand_img, cand_json
+        idx += 1
+
+
+def _prune_empty_dirs_up_to(start_dir: Path, stop_root: Path) -> None:
+    """自底向上删除变空的目录直至 `stop_root`（包含 `stop_root` 本身）；遇非空目录或权限异常即停止。"""
+    try:
+        cur = start_dir.resolve()
+        stop = stop_root.resolve()
+    except OSError:
+        return
+    while True:
+        if cur != stop and stop not in cur.parents:
+            break
+        if not cur.is_dir():
+            break
+        try:
+            next(cur.iterdir())
+            break  # 目录非空，停止清理
+        except StopIteration:
+            try:
+                cur.rmdir()
+            except OSError:
+                break
+        except OSError:
+            break
+        if cur == stop:
+            break
+        cur = cur.parent
+
+
+def discard_images_to_subdir(
+    image_paths: Sequence[Path],
+    root_dir: Path,
+    *,
+    subdir_name: str = DISCARDED_SUBDIR_NAME,
+) -> DiscardBatchRecord:
+    """将指定图片及其同名 `.json` 标注成对移入 `root_dir / _discarded/` 隔离区（保留相对子目录结构）。
+
+    安全与失败回滚约束：
+        - 若 `root_dir` 本身已位于 `_discarded` 目录内，拒绝嵌套剔除并全部记入 `failed`。
+        - 隔离区中存在同名文件时，自动为图片与 `.json` 同步分配 `_2`/`_3` 后缀，绝不覆盖旧文件。
+        - 图片移动成功后若同名 `.json` 移动失败，自动把图片回滚至原路径，避免图片与标注分离。
+        - 单张失败不中断其余图片迁移；返回可传入 `restore_discarded_batch` 的撤销记录。
+    """
+    resolved_root = root_dir.resolve()
+    record = DiscardBatchRecord(root_dir=resolved_root, subdir_name=subdir_name)
+    discard_root = resolved_root / subdir_name
+
+    unique_paths: list[Path] = []
+    seen: set[Path] = set()
+    for raw in image_paths:
+        resolved = Path(raw).resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique_paths.append(resolved)
+
+    if is_inside_discarded_dir(resolved_root, subdir_name=subdir_name):
+        for p in unique_paths:
+            record.failed.append((p, f"当前目录已位于 {subdir_name} 隔离区内，无需重复剔除"))
+        return record
+
+    for src_img in unique_paths:
+        if not src_img.is_file():
+            record.failed.append((src_img, "源文件不存在或已被移走"))
+            continue
+        try:
+            rel_path = src_img.relative_to(resolved_root)
+        except ValueError:
+            rel_path = Path(src_img.name)
+
+        if subdir_name in rel_path.parts:
+            record.failed.append((src_img, f"图片已位于 {subdir_name} 隔离区内"))
+            continue
+
+        src_json = resolve_annotation_json_path(src_img)
+        has_json = src_json.is_file()
+        target_dir = discard_root / rel_path.parent
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            dst_img, dst_json = _allocate_discard_pair_paths(
+                target_dir, src_img.stem, src_img.suffix, with_json=has_json
+            )
+            shutil.move(str(src_img), str(dst_img))
+        except OSError as exc:
+            record.failed.append((src_img, f"移动图片失败：{exc}"))
+            continue
+
+        if has_json and dst_json is not None:
+            try:
+                shutil.move(str(src_json), str(dst_json))
+            except OSError as exc:
+                # 随行 .json 移动失败时立即回滚图片，保持原图与标注成对完整
+                try:
+                    shutil.move(str(dst_img), str(src_img))
+                except OSError:
+                    pass
+                _prune_empty_dirs_up_to(target_dir, discard_root)
+                record.failed.append((src_img, f"移动同名标注文件失败（已回滚）：{exc}"))
+                continue
+
+        record.entries.append(
+            DiscardedFileEntry(
+                original_image=src_img,
+                discarded_image=dst_img.resolve(),
+                original_annotation=src_json if has_json else None,
+                discarded_annotation=dst_json.resolve() if (has_json and dst_json is not None) else None,
+            )
+        )
+
+    return record
+
+
+def restore_discarded_batch(record: DiscardBatchRecord) -> RestoreBatchResult:
+    """将一次 `DiscardBatchRecord` 中的图片及随行 `.json` 从隔离区还原至原位置，并清理变空的隔离目录。
+
+    安全约束：
+        - 若隔离区中文件已丢失，或原位置已有同名新文件占用，拒绝覆盖并记入 `failed`。
+        - 图片移回后若 `.json` 移回失败，自动把图片退回隔离区保持一致性。
+        - 全部条目处理完毕后仅删除已变空的隔离区子目录（非空目录完整保留）。
+    """
+    result = RestoreBatchResult()
+    discard_root = record.root_dir.resolve() / record.subdir_name
+    touched_parents: list[Path] = []
+
+    for entry in reversed(record.entries):
+        src_img = entry.discarded_image
+        dst_img = entry.original_image
+        if not src_img.is_file():
+            result.failed.append((dst_img, "隔离区中的图片文件已不存在，无法恢复"))
+            continue
+        if dst_img.exists():
+            result.failed.append((dst_img, "原位置已存在同名图片文件，为防覆盖已跳过恢复"))
+            continue
+
+        restore_json = entry.discarded_annotation is not None and entry.original_annotation is not None
+        if restore_json:
+            assert entry.discarded_annotation is not None and entry.original_annotation is not None
+            if entry.original_annotation.exists():
+                result.failed.append((dst_img, "原位置已存在同名 .json 标注文件，为防覆盖已跳过恢复"))
+                continue
+
+        try:
+            dst_img.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src_img), str(dst_img))
+        except OSError as exc:
+            result.failed.append((dst_img, f"恢复图片失败：{exc}"))
+            continue
+
+        if restore_json:
+            assert entry.discarded_annotation is not None and entry.original_annotation is not None
+            if entry.discarded_annotation.is_file():
+                try:
+                    shutil.move(str(entry.discarded_annotation), str(entry.original_annotation))
+                except OSError as exc:
+                    try:
+                        shutil.move(str(dst_img), str(src_img))
+                    except OSError:
+                        pass
+                    result.failed.append((dst_img, f"恢复同名标注文件失败（已回滚）：{exc}"))
+                    continue
+
+        touched_parents.append(src_img.parent)
+        result.restored_images.append(dst_img.resolve())
+
+    result.restored_images.reverse()
+    for parent in touched_parents:
+        _prune_empty_dirs_up_to(parent, discard_root)
+    return result
 
 
 def load_classes_txt(classes_file: Path) -> list[str]:

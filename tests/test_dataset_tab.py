@@ -111,6 +111,12 @@ def test_scope_hint_next_to_images_dir(qt_app: QApplication, tmp_path: Path) -> 
     tab.exclude_need_review_chk.setChecked(False)
     assert "共 6 张" in tab.scope_hint.text()
 
+    # 放入 _discarded 隔离区图片后，不计入有效总数并显示已自动忽略提示
+    _make_labeled_dir(root / "_discarded", count=2)
+    tab.mark_annotations_changed(str(root))
+    assert "共 6 张" in tab.scope_hint.text()
+    assert "已自动忽略 _discarded 中的 2 张" in tab.scope_hint.text()
+
     tab.set_frames_dir(str(tmp_path / "missing"))
     tab._refresh_scope_counts()
     assert "不存在" in tab.scope_hint.text()

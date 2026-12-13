@@ -14,12 +14,17 @@ from pathlib import Path
 from PIL import Image
 
 from yolo_studio.core.annotation_io import (
+    DISCARDED_SUBDIR_NAME,
     ImageAnnotationDoc,
     RectAnnotation,
+    count_discarded_images,
+    discard_images_to_subdir,
     inspect_image_status,
+    is_inside_discarded_dir,
     label_color_rgb,
     load_classes_txt,
     load_image_annotation,
+    restore_discarded_batch,
     save_classes_txt,
     save_image_annotation,
     scan_labeling_directory,
@@ -174,3 +179,70 @@ def test_corrupted_json_tolerance_classes_txt_and_palette_stability(tmp_path: Pa
 
     assert label_color_rgb("person") == label_color_rgb("person")
     assert len(label_color_rgb("安全帽")) == 3
+
+
+def test_soft_discard_to_subdir_collision_restore_and_nested_guard(tmp_path: Path) -> None:
+    """验证软剔除成对移动图与 `.json`、保留子目录结构、重名自动顺延、恢复并清理空隔离目录，以及隔离区防套娃。"""
+    root = tmp_path / "frames"
+    img_a = _make_img(root / "video1" / "f001.jpg", (200, 150))
+    img_b = _make_img(root / "f002.jpg", (200, 150))
+    doc_a = load_image_annotation(img_a)
+    doc_a.boxes = [RectAnnotation(label="person", x1=10, y1=10, x2=100, y2=100)]
+    save_image_annotation(doc_a)
+
+    # 1) 批量软剔除：有 .json 的成对移动，无 .json 的仅移图片，均保留相对子目录结构
+    rec1 = discard_images_to_subdir([img_a, img_b], root)
+    assert len(rec1.entries) == 2 and not rec1.failed
+    assert not img_a.exists() and not img_a.with_suffix(".json").exists()
+    assert not img_b.exists()
+    disc_a = root / DISCARDED_SUBDIR_NAME / "video1" / "f001.jpg"
+    disc_b = root / DISCARDED_SUBDIR_NAME / "f002.jpg"
+    assert disc_a.is_file() and disc_a.with_suffix(".json").is_file()
+    assert disc_b.is_file() and not disc_b.with_suffix(".json").exists()
+    assert count_discarded_images(root) == 2
+
+    # 根目录扫描自动忽略 _discarded，直接打开 _discarded 本身时仍可查看隔离区图片
+    assert scan_labeling_directory(root, recursive=True) == []
+    assert len(scan_labeling_directory(root / DISCARDED_SUBDIR_NAME, recursive=True)) == 2
+    assert is_inside_discarded_dir(root / DISCARDED_SUBDIR_NAME) is True
+    assert is_inside_discarded_dir(root) is False
+
+    # 2) 重名冲突防覆盖：在原位置重新出现同名图与 .json 并再次剔除，自动分配 _2 后缀且成对保持
+    img_a_new = _make_img(root / "video1" / "f001.jpg", (200, 150))
+    doc_a_new = load_image_annotation(img_a_new)
+    doc_a_new.boxes = [RectAnnotation(label="car", x1=20, y1=20, x2=90, y2=90)]
+    save_image_annotation(doc_a_new)
+    rec2 = discard_images_to_subdir([img_a_new], root)
+    assert len(rec2.entries) == 1 and not rec2.failed
+    disc_a_2 = root / DISCARDED_SUBDIR_NAME / "video1" / "f001_2.jpg"
+    assert rec2.entries[0].discarded_image == disc_a_2.resolve()
+    assert disc_a_2.is_file() and disc_a_2.with_suffix(".json").is_file()
+    assert load_image_annotation(disc_a).boxes[0].label == "person"
+    assert load_image_annotation(disc_a_2).boxes[0].label == "car"
+    assert count_discarded_images(root) == 3
+
+    # 3) 隔离区防嵌套套娃：以 _discarded 作为根目录执行剔除时被拒绝
+    nested_rec = discard_images_to_subdir([disc_b], root / DISCARDED_SUBDIR_NAME)
+    assert not nested_rec.entries and len(nested_rec.failed) == 1
+    assert disc_b.is_file()
+
+    # 4) 撤销最近一次批次（rec2）：原图与 .json 无损归位；再次撤销 rec1 时原位置已被占用的 f001 拒绝覆盖，f002 正常恢复
+    res2 = restore_discarded_batch(rec2)
+    assert res2.restored_images == [img_a_new.resolve()] and not res2.failed
+    assert img_a_new.is_file() and load_image_annotation(img_a_new).boxes[0].label == "car"
+    assert not disc_a_2.exists() and not disc_a_2.with_suffix(".json").exists()
+
+    res1_conflict = restore_discarded_batch(rec1)
+    assert img_b.resolve() in res1_conflict.restored_images
+    assert len(res1_conflict.failed) == 1  # video1/f001.jpg 已被占用，防覆盖跳过
+    assert disc_a.is_file()  # 被跳过项仍留在隔离区
+
+    # 清走占位的 f001 后再次恢复 rec1（仅剩 f001 在隔离区），全部恢复后 _discarded 空目录自动清理
+    img_a_new.unlink()
+    img_a_new.with_suffix(".json").unlink()
+    rec1_only_a = type(rec1)(root_dir=rec1.root_dir, entries=[rec1.entries[0]])
+    res1_ok = restore_discarded_batch(rec1_only_a)
+    assert res1_ok.restored_images == [img_a.resolve()] and not res1_ok.failed
+    assert load_image_annotation(img_a).boxes[0].label == "person"
+    assert not (root / DISCARDED_SUBDIR_NAME).exists()
+    assert count_discarded_images(root) == 0

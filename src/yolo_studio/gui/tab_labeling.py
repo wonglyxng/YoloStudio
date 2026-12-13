@@ -100,18 +100,26 @@ from PyQt6.QtWidgets import (
 
 from yolo_studio.core.annotation_io import (
     CLASS_COLOR_PRESETS_RGB,
+    DISCARDED_SUBDIR_NAME,
+    DiscardBatchRecord,
     ImageAnnotationDoc,
     ImageStatusSummary,
     RectAnnotation,
+    RestoreBatchResult,
+    count_discarded_images,
     default_label_color_rgb,
+    discard_images_to_subdir,
     format_rgb_hex,
     has_custom_label_color,
     inspect_image_status,
+    is_inside_discarded_dir,
     label_color_rgb,
     load_classes_txt,
     load_image_annotation,
     parse_hex_rgb,
     resolve_annotation_json_path,
+    resolve_discarded_dir,
+    restore_discarded_batch,
     save_classes_txt,
     save_image_annotation,
     scan_labeling_directory,
@@ -152,7 +160,7 @@ from yolo_studio.gui.app_settings import (
     validate_llm_credentials,
 )
 from yolo_studio.gui.class_picker_dialog import ClassPickerDialog
-from yolo_studio.gui.common import GpuTaskGuard, install_combobox_wheel_guard
+from yolo_studio.gui.common import GpuTaskGuard, install_combobox_wheel_guard, open_local_path
 from yolo_studio.gui.class_rename_dialog import ClassRenameDialog
 from yolo_studio.gui.dataset_health_dialog import DatasetHealthDialog
 from yolo_studio.gui.label_audit_dialog import LabelAuditDialog
@@ -161,6 +169,7 @@ from yolo_studio.gui.shortcut_help_dialog import ShortcutHelpDialog
 
 _ADDED_DLL_HANDLES: list[object] = []
 _MAX_UNDO_STEPS = 80
+_MAX_DISCARD_UNDO_STEPS = 50
 _PIXMAP_CACHE_MAX = 8
 # 目标框列表项自定义数据角色：用于驱动每行左侧矢量小眼睛图标绘制，避免使用原生复选框
 _SHAPE_VISIBLE_ROLE = int(Qt.ItemDataRole.UserRole) + 101
@@ -1368,6 +1377,9 @@ class LabelingStudioTab(QWidget):
         self._dirty: bool = False
         self._undo_stack: list[tuple[list[RectAnnotation], dict[str, Any]]] = []
         self._redo_stack: list[tuple[list[RectAnnotation], dict[str, Any]]] = []
+        # 软剔除至 `_discarded/` 隔离区的会话撤销栈（按目录作用域维护，切换目录时清空）与隔离区图片计数缓存
+        self._discard_undo_stack: list[DiscardBatchRecord] = []
+        self._discarded_count: int = 0
 
         self._classes: list[str] = []
         self._active_label: str = ""
@@ -1499,6 +1511,9 @@ class LabelingStudioTab(QWidget):
             "QPushButton#verifyNextBtn { background-color: #eafaf1; border-color: #2da44e; color: #1a7f37; font-weight: 600; }"
             "QPushButton#verifyNextBtn:hover { background-color: #dafbe1; }"
             "QPushButton#verifyNextBtn:disabled { background-color: #f2f2f2; border-color: #d0d7de; color: #999999; }"
+            "QPushButton#discardImgBtn { background-color: #fff1f0; border-color: #ffaba8; color: #cf222e; font-weight: 600; }"
+            "QPushButton#discardImgBtn:hover { background-color: #ffd7d5; border-color: #ff8182; }"
+            "QPushButton#discardImgBtn:disabled { background-color: #f2f2f2; border-color: #d0d7de; color: #999999; }"
             "QPushButton#layoutToggleBtn { padding: 3px 7px; font-size: 12px; color: #57606a; background-color: #f6f8fa; }"
             "QPushButton#layoutToggleBtn:hover { background-color: #eaeef2; color: #24292f; }"
             "QPushButton#layoutToggleBtn:checked { background-color: #eaeef2; border-color: #8c959f; color: #24292f; font-weight: 600; }"
@@ -1573,6 +1588,11 @@ class LabelingStudioTab(QWidget):
         self.verify_next_btn = QPushButton("✓ 通过(F)")
         self.verify_next_btn.setObjectName("verifyNextBtn")
         self.verify_next_btn.setToolTip("标记当前图已人工复核（0 框时保存为显式空图负样本）、清除漏标提醒并自动切换下一张 (F)")
+        self.discard_img_btn = QPushButton("剔除")
+        self.discard_img_btn.setObjectName("discardImgBtn")
+        self.discard_img_btn.setToolTip(
+            f"将当前图（或右侧列表多选图片）及同名 .json 移入 {DISCARDED_SUBDIR_NAME}/ 隔离区，下游自动忽略；Ctrl+Alt+Z 可撤销 (Ctrl+Del)"
+        )
 
         self.keep_view_chk = QCheckBox("保持视野")
         self.keep_view_chk.setChecked(False)
@@ -1618,6 +1638,7 @@ class LabelingStudioTab(QWidget):
             self.next_img_btn,
             self.save_btn,
             self.verify_next_btn,
+            self.discard_img_btn,
             self.keep_view_chk,
             self.show_labels_chk,
             self.auto_save_chk,
@@ -1649,6 +1670,7 @@ class LabelingStudioTab(QWidget):
         t_lay.addWidget(self.next_img_btn)
         t_lay.addWidget(self.save_btn)
         t_lay.addWidget(self.verify_next_btn)
+        t_lay.addWidget(self.discard_img_btn)
         _add_toolbar_sep()
         t_lay.addWidget(self.keep_view_chk)
         t_lay.addSpacing(4)
@@ -1774,6 +1796,8 @@ class LabelingStudioTab(QWidget):
             "QPushButton#focusClassBtn { background-color: #ffffff; border: 1px solid #d0d7de; color: #24292f; font-weight: 600; padding: 1px 6px; }"
             "QPushButton#focusVerifyBtn { background-color: #eafaf1; border: 1px solid #2da44e; color: #1a7f37; font-weight: 600; }"
             "QPushButton#focusVerifyBtn:hover { background-color: #dafbe1; }"
+            "QPushButton#focusDiscardBtn { background-color: #fff1f0; border: 1px solid #ffaba8; color: #cf222e; font-weight: 600; }"
+            "QPushButton#focusDiscardBtn:hover { background-color: #ffd7d5; }"
             "QPushButton#focusExitBtn { background-color: #ddf4ff; border: 1px solid #0969da; color: #0550ae; font-weight: 600; }"
             "QPushButton#focusExitBtn:hover { background-color: #cce8ff; }"
         )
@@ -1823,6 +1847,11 @@ class LabelingStudioTab(QWidget):
         self.focus_verify_btn = QPushButton("✓通过(F)")
         self.focus_verify_btn.setObjectName("focusVerifyBtn")
         self.focus_verify_btn.setToolTip("确认通过当前图并切换下一张 (F)")
+        self.focus_discard_btn = QPushButton("剔除")
+        self.focus_discard_btn.setObjectName("focusDiscardBtn")
+        self.focus_discard_btn.setToolTip(
+            f"将当前图移入 {DISCARDED_SUBDIR_NAME}/ 隔离区并切换下一张 (Ctrl+Del)；Ctrl+Alt+Z 可撤销"
+        )
         self.focus_exit_btn = QPushButton("退出专注(F11)")
         self.focus_exit_btn.setObjectName("focusExitBtn")
         self.focus_exit_btn.setToolTip("退出专注全画布模式，恢复顶部工作流标签栏与主工具栏 (F11)")
@@ -1831,6 +1860,7 @@ class LabelingStudioTab(QWidget):
             self.focus_prev_btn,
             self.focus_next_btn,
             self.focus_verify_btn,
+            self.focus_discard_btn,
             self.focus_exit_btn,
         ):
             fw.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -1839,6 +1869,7 @@ class LabelingStudioTab(QWidget):
         ff_lay.addWidget(self.focus_progress_label)
         ff_lay.addWidget(self.focus_next_btn)
         ff_lay.addWidget(self.focus_verify_btn)
+        ff_lay.addWidget(self.focus_discard_btn)
         ff_lay.addWidget(self.focus_exit_btn)
         self.focus_footer_bar.setVisible(False)
 
@@ -2473,10 +2504,39 @@ class LabelingStudioTab(QWidget):
         jump_row.addWidget(self.next_unlabeled_btn)
         file_lay.addLayout(jump_row)
 
+        # 按需显示的隔离区状态条（仅当前目录存在 _discarded 图片或本次会话有可撤销剔除记录时浮现）
+        self.discard_bar = QFrame()
+        self.discard_bar.setObjectName("discardSummaryBar")
+        self.discard_bar.setStyleSheet(
+            "QFrame#discardSummaryBar { background-color: #fff5f5; border: 1px solid #ffccc7; border-radius: 4px; }"
+            "QFrame#discardSummaryBar QLabel { border: none; background: transparent; color: #a8071a; font-size: 11px; font-weight: 500; }"
+            "QFrame#discardSummaryBar QPushButton { padding: 1px 6px; font-size: 11px; min-height: 18px; min-width: 0px; }"
+        )
+        db_lay = QHBoxLayout(self.discard_bar)
+        db_lay.setContentsMargins(6, 2, 6, 2)
+        db_lay.setSpacing(4)
+        self.discard_bar_label = _ElidedStatusLabel("", min_width=40)
+        self.undo_discard_btn = QPushButton("撤销")
+        self.undo_discard_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.undo_discard_btn.setToolTip(
+            f"撤销上次剔除，将图片及同名 .json 从 {DISCARDED_SUBDIR_NAME}/ 恢复回原位置 (Ctrl+Alt+Z)"
+        )
+        self.open_discard_dir_btn = QPushButton("查看")
+        self.open_discard_dir_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.open_discard_dir_btn.setToolTip(
+            f"在文件管理器中打开 {DISCARDED_SUBDIR_NAME}/ 隔离区目录（下游自动忽略；需要释放空间时可整体删除）"
+        )
+        db_lay.addWidget(self.discard_bar_label, 1)
+        db_lay.addWidget(self.undo_discard_btn)
+        db_lay.addWidget(self.open_discard_dir_btn)
+        self.discard_bar.setVisible(False)
+        file_lay.addWidget(self.discard_bar)
+
         self.file_list = _EmptyHintListWidget(
             "尚未打开图片目录\n点击左上角「打开目录」选择图片文件夹"
         )
         self.file_list.setAlternatingRowColors(True)
+        self.file_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.file_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.file_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -2615,6 +2675,7 @@ class LabelingStudioTab(QWidget):
         self.focus_prev_btn.clicked.connect(self.open_prev_image)
         self.focus_next_btn.clicked.connect(self.open_next_image)
         self.focus_verify_btn.clicked.connect(self._verify_and_next)
+        self.focus_discard_btn.clicked.connect(self._on_discard_current_or_selected_clicked)
         self.toggle_sidebar_btn.clicked.connect(self.toggle_sidebar)
         self.rail_collapse_btn.clicked.connect(self.toggle_sidebar)
         self.rail_classes_btn.clicked.connect(lambda: self._on_rail_tab_clicked("classes"))
@@ -2654,6 +2715,9 @@ class LabelingStudioTab(QWidget):
         self.next_img_btn.clicked.connect(self.open_next_image)
         self.save_btn.clicked.connect(lambda: self.save_current_annotation(force=True))
         self.verify_next_btn.clicked.connect(self._verify_and_next)
+        self.discard_img_btn.clicked.connect(self._on_discard_current_or_selected_clicked)
+        self.undo_discard_btn.clicked.connect(self.undo_last_discard)
+        self.open_discard_dir_btn.clicked.connect(self._open_discarded_folder)
         self.clear_hint_btn.clicked.connect(self._clear_missing_hint)
         self.edit_issue_btn.clicked.connect(self._prompt_issue_note)
         self.next_issue_banner_btn.clicked.connect(self.open_next_issue_image)
@@ -2684,6 +2748,7 @@ class LabelingStudioTab(QWidget):
         self.jump_index_edit.returnPressed.connect(self._on_jump_to_index)
         self.next_unlabeled_btn.clicked.connect(self.open_next_unlabeled_image)
         self.file_list.currentRowChanged.connect(self._on_file_row_changed)
+        self.file_list.itemSelectionChanged.connect(self._on_file_selection_changed)
         self.file_list.customContextMenuRequested.connect(self._on_file_list_context_menu)
 
         self.add_class_btn.clicked.connect(self._on_add_class_from_input)
@@ -3135,6 +3200,23 @@ class LabelingStudioTab(QWidget):
             ):
                 self._toggle_hide_show_all_boxes()
                 return True
+            if (
+                key == Qt.Key.Key_Delete
+                and bool(mods & Qt.KeyboardModifier.ControlModifier)
+                and not (mods & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier | Qt.KeyboardModifier.ShiftModifier))
+            ):
+                if not event.isAutoRepeat():
+                    self._on_discard_current_or_selected_clicked()
+                return True
+            if (
+                key == Qt.Key.Key_Z
+                and bool(mods & Qt.KeyboardModifier.ControlModifier)
+                and bool(mods & Qt.KeyboardModifier.AltModifier)
+                and not (mods & (Qt.KeyboardModifier.MetaModifier | Qt.KeyboardModifier.ShiftModifier))
+            ):
+                if not event.isAutoRepeat():
+                    self.undo_last_discard()
+                return True
             if key == Qt.Key.Key_Space and not has_cmd:
                 if not event.isAutoRepeat():
                     self.canvas.set_space_pressed(True)
@@ -3574,6 +3656,7 @@ class LabelingStudioTab(QWidget):
             self._hidden_classes_order.clear()
             self.canvas.set_hidden_classes(set())
             self.clear_audit_result(refresh_list=False)
+            self._discard_undo_stack.clear()
         self._reset_box_visibility_state()
         self._locked_box_indices.clear()
         self._doc = None
@@ -3595,6 +3678,7 @@ class LabelingStudioTab(QWidget):
         self._current_dir = target_dir
         self._all_images = images
         self._status_map = {}
+        self._discarded_count = count_discarded_images(target_dir)
 
         discovered_labels: list[str] = []
         for img_path in images:
@@ -3644,12 +3728,20 @@ class LabelingStudioTab(QWidget):
             self._refresh_shape_list()
             self._refresh_review_banner()
             self._refresh_footer_and_title()
+            self._refresh_discard_bar()
             self._refresh_action_states()
-            self.status_label.set_display_and_full_text(
-                f"无图片：{target_dir.name or str(target_dir)}",
-                f"当前目录无图片：{target_dir}",
-                tooltip=f"当前目录无图片：{target_dir}",
-            )
+            if self._discarded_count > 0:
+                self.status_label.set_display_and_full_text(
+                    f"无待标图（隔离区 {self._discarded_count} 张）",
+                    f"当前目录无待标注图片（另有 {self._discarded_count} 张位于 {DISCARDED_SUBDIR_NAME}/）：{target_dir}",
+                    tooltip=f"当前目录无待标注图片（另有 {self._discarded_count} 张位于 {DISCARDED_SUBDIR_NAME}/）：{target_dir}",
+                )
+            else:
+                self.status_label.set_display_and_full_text(
+                    f"无图片：{target_dir.name or str(target_dir)}",
+                    f"当前目录无图片：{target_dir}",
+                    tooltip=f"当前目录无图片：{target_dir}",
+                )
             return True
 
         target_img = images[0]
@@ -3665,6 +3757,7 @@ class LabelingStudioTab(QWidget):
                 target_img = resolved_sel
 
         self._select_image_in_list(target_img)
+        self._refresh_discard_bar()
         if self.isVisible():
             QTimer.singleShot(0, self._focus_canvas_if_ready)
         return True
@@ -4762,6 +4855,24 @@ class LabelingStudioTab(QWidget):
         self.save_btn.setEnabled(has_img)
         self.verify_next_btn.setEnabled(has_img)
         self.focus_verify_btn.setEnabled(has_img)
+        ai_busy = sam_busy or sam_point_busy or llm_busy or audit_llm_busy
+        discard_targets = self._discard_targets_for_action()
+        can_discard = self._is_discard_allowed() and bool(discard_targets) and not ai_busy
+        self.discard_img_btn.setEnabled(can_discard)
+        self.focus_discard_btn.setEnabled(self._is_discard_allowed() and has_img and not ai_busy)
+        if self._current_dir is not None and is_inside_discarded_dir(self._current_dir):
+            self.discard_img_btn.setToolTip(
+                f"当前正在查看 {DISCARDED_SUBDIR_NAME}/ 隔离区目录，不可嵌套剔除"
+            )
+        elif len(discard_targets) > 1:
+            self.discard_img_btn.setToolTip(
+                f"将右侧列表已选中的 {len(discard_targets)} 张图片及同名 .json 批量移入 {DISCARDED_SUBDIR_NAME}/ 隔离区；Ctrl+Alt+Z 可撤销 (Ctrl+Del)"
+            )
+        else:
+            self.discard_img_btn.setToolTip(
+                f"将当前图（或右侧列表多选图片）及同名 .json 移入 {DISCARDED_SUBDIR_NAME}/ 隔离区，下游自动忽略；Ctrl+Alt+Z 可撤销 (Ctrl+Del)"
+            )
+        self.undo_discard_btn.setEnabled(bool(self._discard_undo_stack) and not ai_busy)
         self.prev_img_btn.setEnabled(len(self._filtered_images) > 1)
         self.next_img_btn.setEnabled(len(self._filtered_images) > 1)
         self.focus_prev_btn.setEnabled(len(self._filtered_images) > 1)
@@ -7143,6 +7254,17 @@ class LabelingStudioTab(QWidget):
         if self._locked_box_indices:
             unlock_all_act = menu.addAction("解锁当前图全部框")
 
+        menu.addSeparator()
+        discard_cur_act = menu.addAction(f"移入隔离区 {DISCARDED_SUBDIR_NAME}/ (Ctrl+Del)")
+        discard_cur_act.setEnabled(
+            self._is_discard_allowed() and not self._is_ai_worker_busy()
+        )
+        undo_discard_act = None
+        if self._discard_undo_stack:
+            last_cnt = len(self._discard_undo_stack[-1].entries)
+            undo_discard_act = menu.addAction(f"撤销上次剔除 ({last_cnt} 张) (Ctrl+Alt+Z)")
+            undo_discard_act.setEnabled(not self._is_ai_worker_busy())
+
         chosen = menu.exec(global_pos)
         if chosen is edit_act:
             self.canvas.set_mode(AnnotationCanvasView.MODE_EDIT)
@@ -7189,6 +7311,10 @@ class LabelingStudioTab(QWidget):
             self._toggle_solo_inspect()
         elif unlock_all_act is not None and chosen is unlock_all_act:
             self._unlock_all_boxes()
+        elif chosen is discard_cur_act:
+            self.discard_images([self._doc.image_path])
+        elif undo_discard_act is not None and chosen is undo_discard_act:
+            self.undo_last_discard()
 
     def _on_crosshair_toggled(self, checked: bool) -> None:
         self.canvas.set_always_show_crosshair(checked)
@@ -8901,32 +9027,434 @@ class LabelingStudioTab(QWidget):
         self.cursor_info_label.setText(f"坐标: ({x}, {y})" if x >= 0 and y >= 0 else "坐标: -")
 
     # ------------------------------------------------------------------
+    # 图片软剔除至 `_discarded/` 隔离区与会话撤销恢复
+    # ------------------------------------------------------------------
+    def _is_ai_worker_busy(self) -> bool:
+        """判断当前是否存在运行中的本地 SAM 或 AI 精修/反查后台线程。"""
+        return any(
+            worker is not None and worker.isRunning()
+            for worker in (
+                self.sam_worker,
+                self.sam_point_worker,
+                self.llm_fix_worker,
+                self.audit_llm_worker,
+            )
+        )
+
+    def _is_discard_allowed(self) -> bool:
+        """判断当前目录是否允许执行软剔除（已打开目录且未处于 `_discarded` 隔离区内部）。"""
+        return self._current_dir is not None and not is_inside_discarded_dir(self._current_dir)
+
+    def _selected_file_paths(self) -> list[Path]:
+        """按列表可视顺序返回右侧图片列表中当前选中的不重复绝对路径列表。"""
+        selected_items = self.file_list.selectedItems()
+        if not selected_items:
+            return []
+        ordered = sorted(selected_items, key=self.file_list.row)
+        paths: list[Path] = []
+        seen: set[Path] = set()
+        for item in ordered:
+            raw = item.data(Qt.ItemDataRole.UserRole)
+            if not raw:
+                continue
+            resolved = Path(str(raw)).resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                paths.append(resolved)
+        return paths
+
+    def _discard_targets_for_action(self) -> list[Path]:
+        """解析工具栏「剔除」与 `Ctrl+Del` 的目标图片：多选时批量剔除所选，否则剔除当前图。"""
+        selected = self._selected_file_paths()
+        if len(selected) > 1:
+            return selected
+        if self._doc is not None:
+            return [self._doc.image_path.resolve()]
+        return selected
+
+    def _on_file_selection_changed(self) -> None:
+        if self._syncing_lists:
+            return
+        self._refresh_action_states()
+
+    def _clear_loaded_image_state(self, *, hint_text: str = "") -> None:
+        """清空当前已加载图片与画布状态（用于剔除最后一张或当前筛选结果变空时避免残留旧画面）。"""
+        self._doc = None
+        self._dirty = False
+        self._last_nudge_key = None
+        self._sam_point_req_id += 1
+        self._sam_hover_req_id += 1
+        self._sam_precompute_timer.stop()
+        self._sam_hover_timer.stop()
+        self._pending_sam_hover_pos = None
+        self._last_sam_hover_pos = None
+        self._pending_sam_point_request = None
+        self._pending_sam_refine_request = None
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._reset_box_visibility_state()
+        self._locked_box_indices.clear()
+        self.canvas.clear_image()
+        self._refresh_shape_list()
+        self._refresh_confidence_filter_bar()
+        self._refresh_review_banner()
+        self._refresh_audit_banner_and_overlays()
+        self._refresh_footer_and_title()
+        self._refresh_progress_summary()
+        self._refresh_action_states()
+        if hint_text:
+            self.save_state_label.setText(hint_text)
+        if self._current_dir is not None and not self._all_images:
+            if self._discarded_count > 0:
+                self.status_label.set_display_and_full_text(
+                    f"无待标图（隔离区 {self._discarded_count} 张）",
+                    f"当前目录无待标注图片（另有 {self._discarded_count} 张位于 {DISCARDED_SUBDIR_NAME}/）：{self._current_dir}",
+                    tooltip=f"当前目录无待标注图片（另有 {self._discarded_count} 张位于 {DISCARDED_SUBDIR_NAME}/）：{self._current_dir}",
+                )
+            else:
+                self.status_label.set_display_and_full_text(
+                    f"无图片：{self._current_dir.name or str(self._current_dir)}",
+                    f"当前目录无图片：{self._current_dir}",
+                    tooltip=f"当前目录无图片：{self._current_dir}",
+                )
+
+    def _refresh_discard_bar(self) -> None:
+        """按隔离区文件数与会话撤销栈状态显隐右侧紧凑隔离区状态条（无隔离文件时完全隐藏）。"""
+        has_undo = bool(self._discard_undo_stack)
+        show = self._current_dir is not None and (self._discarded_count > 0 or has_undo)
+        self.discard_bar.setVisible(show)
+        if not show or self._current_dir is None:
+            return
+        discard_dir = resolve_discarded_dir(self._current_dir)
+        tip = (
+            f"隔离区目录：{discard_dir}\n"
+            "已软剔除的图片与同名 .json 暂存于此，工作台、自动智能标注与数据集准备均会自动忽略。\n"
+            "可按 Ctrl+Alt+Z 撤销上次剔除，或点「查看」手动清理释放磁盘空间。"
+        )
+        self.discard_bar.setToolTip(tip)
+        self.discard_bar_label.set_display_and_full_text(
+            f"隔离区 {self._discarded_count} 张",
+            f"隔离区 {self._discarded_count} 张（{discard_dir}）",
+            tooltip=tip,
+        )
+        self.undo_discard_btn.setVisible(has_undo)
+        if has_undo:
+            last_cnt = len(self._discard_undo_stack[-1].entries)
+            self.undo_discard_btn.setText(f"撤销({last_cnt})")
+        self.open_discard_dir_btn.setVisible(self._discarded_count > 0)
+
+    def _open_discarded_folder(self) -> None:
+        """在系统文件管理器中打开当前目录对应的 `_discarded/` 隔离区。"""
+        if self._current_dir is None:
+            return
+        discard_dir = resolve_discarded_dir(self._current_dir)
+        if discard_dir.is_dir():
+            open_local_path(str(discard_dir))
+        else:
+            QMessageBox.information(
+                self, "隔离区为空", f"当前目录下尚不存在 {DISCARDED_SUBDIR_NAME}/ 隔离区目录。"
+            )
+
+    def _on_discard_current_or_selected_clicked(self) -> None:
+        self.discard_images()
+
+    def discard_images(
+        self, image_paths: list[Path] | tuple[Path, ...] | None = None
+    ) -> DiscardBatchRecord | None:
+        """将指定图片（默认当前图或列表多选图）及同名 `.json` 软剔除至 `_discarded/` 隔离区。
+
+        副作用与状态同步：
+            - 不修改或永久删除原图内容，保留相对子目录结构并在重名时自动顺延后缀；
+            - 若当前正显示的图片在剔除清单中，会先清除其未保存脏标记 `_dirty` 防止切图误写旧路径，
+              并在移出后平滑跳转至筛选列表中的下一张（或末尾剩余图；无剩余时安全清空画布）；
+            - 将本次批次压入 `_discard_undo_stack`，支持通过 `undo_last_discard` (`Ctrl+Alt+Z`) 一键恢复；
+            - 发射 `annotations_changed` 通知「4. 数据集准备」同步刷新候选计数与过期状态。
+        """
+        if self._current_dir is None:
+            return None
+        if self._is_ai_worker_busy():
+            self.canvas.show_hud_message(
+                "AI / SAM 任务运行中，请等待结束后再剔除图片", color="#b25900", duration_ms=1800
+            )
+            return None
+        if not self._is_discard_allowed():
+            self.canvas.show_hud_message(
+                f"当前正在查看 {DISCARDED_SUBDIR_NAME}/ 隔离区，无需重复剔除",
+                color="#b25900",
+                duration_ms=1800,
+            )
+            return None
+
+        raw_targets = (
+            list(image_paths) if image_paths is not None else self._discard_targets_for_action()
+        )
+        targets: list[Path] = []
+        seen: set[Path] = set()
+        for raw in raw_targets:
+            resolved = Path(raw).resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                targets.append(resolved)
+        if not targets:
+            return None
+
+        cur_img = self._doc.image_path.resolve() if self._doc is not None else None
+        old_filtered = list(self._filtered_images)
+        old_row = -1
+        if cur_img is not None:
+            try:
+                old_row = old_filtered.index(cur_img)
+            except ValueError:
+                old_row = self.file_list.currentRow()
+
+        # 抑制目录监听防抖，避免本次工作台主动移出触发多余外部变更回调
+        self._suppress_watch_until = time.monotonic() + 1.0
+        record = discard_images_to_subdir(targets, self._current_dir)
+
+        if record.entries:
+            self._discard_undo_stack.append(record)
+            if len(self._discard_undo_stack) > _MAX_DISCARD_UNDO_STEPS:
+                self._discard_undo_stack = self._discard_undo_stack[-_MAX_DISCARD_UNDO_STEPS:]
+
+            moved_set = {e.original_image.resolve() for e in record.entries}
+            self._all_images = [p for p in self._all_images if p.resolve() not in moved_set]
+            for moved_p in moved_set:
+                self._status_map.pop(moved_p, None)
+            stale_cache_keys = [
+                k for k in self._pixmap_cache.keys() if k[0].resolve() in moved_set
+            ]
+            for ck in stale_cache_keys:
+                self._pixmap_cache.pop(ck, None)
+
+            cur_was_moved = cur_img is not None and cur_img in moved_set
+            if cur_was_moved:
+                # 必须在切图前清除脏标记，防止 `_on_file_row_changed` 误把刚移走的图片 `.json` 写回旧目录
+                self._dirty = False
+                self._doc = None
+                self._sam_point_req_id += 1
+                self._sam_hover_req_id += 1
+                self._sam_precompute_timer.stop()
+                self._sam_hover_timer.stop()
+                self._pending_sam_hover_pos = None
+                self._last_sam_hover_pos = None
+                self._pending_sam_point_request = None
+                self._pending_sam_refine_request = None
+
+            self._discarded_count = count_discarded_images(self._current_dir)
+            self._apply_file_filter(keep_current=not cur_was_moved)
+
+            if cur_was_moved:
+                if self._filtered_images:
+                    remaining_set = set(self._filtered_images)
+                    next_img: Path | None = None
+                    if old_row >= 0:
+                        for cand in old_filtered[old_row + 1 :]:
+                            if cand in remaining_set:
+                                next_img = cand
+                                break
+                    if next_img is None:
+                        fallback_idx = (
+                            max(0, min(old_row, len(self._filtered_images) - 1))
+                            if old_row >= 0
+                            else 0
+                        )
+                        next_img = self._filtered_images[fallback_idx]
+                    self._select_image_in_list(next_img)
+                else:
+                    self._clear_loaded_image_state(
+                        hint_text=(
+                            "目录内图片已全部移入隔离区"
+                            if not self._all_images
+                            else "当前筛选条件下已无剩余图片"
+                        )
+                    )
+
+            self._refresh_discard_bar()
+            self._refresh_progress_summary()
+            self._refresh_action_states()
+            self.annotations_changed.emit(str(self._current_dir))
+
+            n_moved = len(record.entries)
+            if n_moved == 1:
+                msg = (
+                    f"已移入 {DISCARDED_SUBDIR_NAME}/：{record.entries[0].original_image.name}"
+                    "（Ctrl+Alt+Z 可撤销）"
+                )
+            else:
+                msg = f"已批量移入 {DISCARDED_SUBDIR_NAME}/：{n_moved} 张图片（Ctrl+Alt+Z 可撤销）"
+            self.save_state_label.setText(f"已剔除 {n_moved} 张")
+            self.save_state_label.setStyleSheet(
+                "border: none; color: #cf222e; font-weight: 600; font-size: 11px;"
+            )
+            self.canvas.show_hud_message(msg, color="#cf222e", duration_ms=2200)
+            if self.isVisible():
+                QTimer.singleShot(0, self._focus_canvas_if_ready)
+
+        if record.failed:
+            detail_lines = [f"- {p.name}: {reason}" for p, reason in record.failed[:8]]
+            if len(record.failed) > 8:
+                detail_lines.append(f"... 等共 {len(record.failed)} 项失败")
+            QMessageBox.warning(
+                self,
+                "部分图片剔除失败" if record.entries else "剔除图片失败",
+                "\n".join(detail_lines),
+            )
+        return record
+
+    def undo_last_discard(self) -> RestoreBatchResult | None:
+        """撤销最近一次图片软剔除操作，将整批图片及随行 `.json` 从 `_discarded/` 恢复并切回首张恢复图。"""
+        if self._current_dir is None or not self._discard_undo_stack:
+            if self.isVisible() and self._doc is not None:
+                self.canvas.show_hud_message(
+                    "暂无可撤销的图片剔除记录", color="#57606a", duration_ms=1400
+                )
+            return None
+        if self._is_ai_worker_busy():
+            self.canvas.show_hud_message(
+                "AI / SAM 任务运行中，请等待结束后再撤销剔除", color="#b25900", duration_ms=1800
+            )
+            return None
+        if not self._may_continue():
+            return None
+
+        record = self._discard_undo_stack.pop()
+        self._suppress_watch_until = time.monotonic() + 1.0
+        res = restore_discarded_batch(record)
+        self._discarded_count = count_discarded_images(self._current_dir)
+
+        if res.restored_images:
+            existing_set = {p.resolve() for p in self._all_images}
+            new_labels: list[str] = []
+            for img_path in res.restored_images:
+                resolved = img_path.resolve()
+                if resolved not in existing_set:
+                    self._all_images.append(resolved)
+                    existing_set.add(resolved)
+                summary = inspect_image_status(resolved)
+                self._status_map[resolved] = summary
+                for lbl in summary.labels:
+                    if lbl not in self._classes and lbl not in new_labels:
+                        new_labels.append(lbl)
+            self._all_images.sort()
+            if new_labels:
+                self._merge_classes(new_labels, replace_order=False)
+
+            self._apply_file_filter(keep_current=False)
+            focus_img = res.restored_images[0].resolve()
+            if focus_img not in self._filtered_images:
+                self._syncing_lists = True
+                try:
+                    self.file_search.clear()
+                    self.status_filter_combo.setCurrentIndex(0)
+                finally:
+                    self._syncing_lists = False
+                self._apply_file_filter(keep_current=False)
+            self._select_image_in_list(focus_img)
+            self.annotations_changed.emit(str(self._current_dir))
+
+            n_restored = len(res.restored_images)
+            if n_restored == 1:
+                msg = f"已从 {DISCARDED_SUBDIR_NAME}/ 恢复：{focus_img.name}"
+            else:
+                msg = f"已从 {DISCARDED_SUBDIR_NAME}/ 批量恢复 {n_restored} 张图片"
+            self.save_state_label.setText(f"已恢复 {n_restored} 张")
+            self.save_state_label.setStyleSheet(
+                "border: none; color: #1a7f37; font-weight: 600; font-size: 11px;"
+            )
+            self.canvas.show_hud_message(msg, color="#2da44e", duration_ms=2000)
+
+        self._refresh_discard_bar()
+        self._refresh_progress_summary()
+        self._refresh_action_states()
+
+        if res.failed:
+            detail_lines = [f"- {p.name}: {reason}" for p, reason in res.failed[:8]]
+            if len(res.failed) > 8:
+                detail_lines.append(f"... 等共 {len(res.failed)} 项失败")
+            QMessageBox.warning(
+                self,
+                "部分图片恢复失败" if res.restored_images else "撤销剔除失败",
+                "\n".join(detail_lines),
+            )
+        return res
+
+    # ------------------------------------------------------------------
     # 文件列表右键菜单与顶部工作流按钮
     # ------------------------------------------------------------------
     def _on_file_list_context_menu(self, pos) -> None:
         item = self.file_list.itemAt(pos)
         if item is None:
             return
-        img_path = Path(str(item.data(Qt.ItemDataRole.UserRole)))
+        clicked_path = Path(str(item.data(Qt.ItemDataRole.UserRole))).resolve()
+        selected_items = self.file_list.selectedItems()
+        if item in selected_items and len(selected_items) > 1:
+            target_paths = self._selected_file_paths()
+        else:
+            target_paths = [clicked_path]
+        is_multi = len(target_paths) > 1
+
         menu = QMenu(self)
+        discard_text = (
+            f"批量移入隔离区 {DISCARDED_SUBDIR_NAME}/ (已选 {len(target_paths)} 张)"
+            if is_multi
+            else f"移入隔离区 {DISCARDED_SUBDIR_NAME}/ (Ctrl+Del)"
+        )
+        discard_act = menu.addAction(discard_text)
+        discard_act.setEnabled(
+            self._is_discard_allowed() and not self._is_ai_worker_busy()
+        )
+
+        undo_discard_act = None
+        if self._discard_undo_stack:
+            last_cnt = len(self._discard_undo_stack[-1].entries)
+            undo_discard_act = menu.addAction(f"撤销上次剔除 ({last_cnt} 张) (Ctrl+Alt+Z)")
+            undo_discard_act.setEnabled(not self._is_ai_worker_busy())
+
+        menu.addSeparator()
         reveal_act = menu.addAction("在文件管理器中定位")
-        clear_json_act = menu.addAction("删除同名 .json 标注文件")
+        open_discard_act = None
+        if self._current_dir is not None and self._discarded_count > 0:
+            open_discard_act = menu.addAction(
+                f"打开隔离区 {DISCARDED_SUBDIR_NAME}/ ({self._discarded_count} 张)"
+            )
+        clear_json_act = menu.addAction(
+            f"批量删除同名 .json 标注文件 ({len(target_paths)} 张)"
+            if is_multi
+            else "删除同名 .json 标注文件"
+        )
         chosen = menu.exec(self.file_list.mapToGlobal(pos))
-        if chosen is reveal_act:
-            self._reveal_in_file_manager(img_path)
+        if chosen is discard_act:
+            self.discard_images(target_paths)
+        elif undo_discard_act is not None and chosen is undo_discard_act:
+            self.undo_last_discard()
+        elif chosen is reveal_act:
+            self._reveal_in_file_manager(clicked_path)
+        elif open_discard_act is not None and chosen is open_discard_act:
+            self._open_discarded_folder()
         elif chosen is clear_json_act:
-            json_p = img_path.with_suffix(".json")
-            if json_p.is_file():
-                try:
-                    json_p.unlink()
-                except OSError as exc:
-                    QMessageBox.warning(self, "删除失败", str(exc))
-                    return
-                if self._doc is not None and self._doc.image_path == img_path.resolve():
-                    self._load_image(img_path)
-                self._update_single_image_status(img_path)
-                if self._current_dir is not None:
-                    self.annotations_changed.emit(str(self._current_dir))
+            deleted_any = False
+            errors: list[str] = []
+            cur_reloaded = False
+            for img_path in target_paths:
+                json_p = img_path.with_suffix(".json")
+                if json_p.is_file():
+                    try:
+                        json_p.unlink()
+                    except OSError as exc:
+                        errors.append(f"{json_p.name}: {exc}")
+                        continue
+                    deleted_any = True
+                    if self._doc is not None and self._doc.image_path == img_path:
+                        self._dirty = False
+                        self._load_image(img_path)
+                        cur_reloaded = True
+                    self._update_single_image_status(img_path)
+            if errors:
+                QMessageBox.warning(self, "删除失败", "\n".join(errors[:8]))
+            if deleted_any and self._current_dir is not None:
+                if not cur_reloaded:
+                    self._refresh_progress_summary()
+                self.annotations_changed.emit(str(self._current_dir))
 
     @staticmethod
     def _reveal_in_file_manager(path: Path) -> None:

@@ -5511,3 +5511,166 @@ def test_annotation_canvas_draw_first_point_reliability_and_hud_avoidance(
     finally:
         assert win.labeling_tab.prepare_for_close() is True
         win.close()
+
+
+def test_workbench_soft_discard_batch_undo_shortcuts_and_downstream_ignore(
+    qt_app: QApplication, tmp_path: Path
+) -> None:
+    """验证工作台单图/列表多选软剔除至 `_discarded/`、`Ctrl+Del` / `Ctrl+Alt+Z` 快捷键、搜索框防误触与下游自动忽略。"""
+    from yolo_studio.core.annotation_io import DISCARDED_SUBDIR_NAME, RectAnnotation, load_image_annotation, save_image_annotation
+    from yolo_studio.core.dataset_converter import DatasetBuildConfig, scan_dataset
+    from yolo_studio.core.mllm_reviewer import collect_review_images
+    from yolo_studio.gui.shortcut_help_dialog import WORKBENCH_SHORTCUT_GROUPS
+
+    frames_dir = tmp_path / "discard_frames"
+    f0 = frames_dir / "f0.jpg"
+    f1 = frames_dir / "sub" / "f1.jpg"
+    f2 = frames_dir / "sub" / "f2.jpg"
+    f3 = frames_dir / "f3.jpg"
+    for p in (f0, f1, f2, f3):
+        _write_sample_frame(p, size=(640, 480))
+    doc0 = load_image_annotation(f0)
+    doc0.boxes = [RectAnnotation(label="person", x1=40.0, y1=40.0, x2=200.0, y2=240.0)]
+    save_image_annotation(doc0)
+    doc1 = load_image_annotation(f1)
+    doc1.boxes = [RectAnnotation(label="car", x1=80.0, y1=60.0, x2=260.0, y2=220.0)]
+    save_image_annotation(doc1)
+
+    win = _make_window(tmp_path)
+    win.show()
+    QTest.qWaitForWindowExposed(win)
+    win.activateWindow()
+    qt_app.processEvents()
+    try:
+        tab = win.labeling_tab
+        win.tabs.setCurrentWidget(tab)
+        qt_app.processEvents()
+
+        # 顶栏剔除按钮位于「✓ 通过(F)」与「保持视野」之间
+        x_verify = tab.verify_next_btn.mapTo(tab, tab.verify_next_btn.rect().topLeft()).x()
+        x_discard = tab.discard_img_btn.mapTo(tab, tab.discard_img_btn.rect().topLeft()).x()
+        x_keep = tab.keep_view_chk.mapTo(tab, tab.keep_view_chk.rect().topLeft()).x()
+        assert x_verify < x_discard < x_keep
+
+        changed_dirs: list[str] = []
+        tab.annotations_changed.connect(changed_dirs.append)
+
+        assert tab.open_directory(frames_dir) is True
+        qt_app.processEvents()
+        assert tab.file_list.count() == 4
+        assert tab.discard_bar.isVisible() is False
+        assert tab.current_image_path() == f0.resolve()
+
+        # 1) 聚焦搜索框时按 Ctrl+Del 走文本编辑，绝不误剔除当前图
+        tab.activate_sidebar_tab("files", expand=True)
+        tab.file_search.setText("abc")
+        tab.file_search.setCursorPosition(0)
+        tab.file_search.setFocus()
+        qt_app.processEvents()
+        QTest.keyClick(tab.file_search, Qt.Key.Key_Delete, Qt.KeyboardModifier.ControlModifier)
+        qt_app.processEvents()
+        assert f0.is_file()
+        assert tab.discard_bar.isVisible() is False
+        tab.file_search.clear()
+        tab.canvas.setFocus()
+        qt_app.processEvents()
+
+        # 2) 当前图存在未保存脏改动时按 Ctrl+Del 软剔除：不把旧 .json 回写到原目录，成对移入 _discarded/ 并跳到下一张
+        assert tab._doc is not None
+        tab._doc.boxes.append(RectAnnotation(label="person", x1=300.0, y1=100.0, x2=420.0, y2=260.0))
+        tab._dirty = True
+        QTest.keyClick(tab.canvas, Qt.Key.Key_Delete, Qt.KeyboardModifier.ControlModifier)
+        qt_app.processEvents()
+
+        assert not f0.exists() and not f0.with_suffix(".json").exists()
+        disc_f0 = frames_dir / DISCARDED_SUBDIR_NAME / "f0.jpg"
+        assert disc_f0.is_file() and disc_f0.with_suffix(".json").is_file()
+        assert tab.file_list.count() == 3
+        assert tab.current_image_path() is not None and tab.current_image_path() != f0.resolve()
+        assert tab.discard_bar.isVisible() is True
+        assert "隔离区 1 张" in tab.discard_bar_label.full_text()
+        assert tab.undo_discard_btn.text() == "撤销(1)"
+        assert changed_dirs and Path(changed_dirs[-1]).resolve() == frames_dir.resolve()
+
+        # 3) 右侧列表多选 2 张（含子目录图片）批量剔除：均移入 _discarded/ 并保留相对子目录，下游自动忽略
+        tab.file_list.clearSelection()
+        row_f1 = next(i for i, p in enumerate(tab._filtered_images) if p == f1.resolve())
+        row_f2 = next(i for i, p in enumerate(tab._filtered_images) if p == f2.resolve())
+        tab.file_list.item(row_f1).setSelected(True)
+        tab.file_list.item(row_f2).setSelected(True)
+        qt_app.processEvents()
+        assert "已选中的 2 张" in tab.discard_img_btn.toolTip()
+
+        tab.discard_img_btn.click()
+        qt_app.processEvents()
+        assert not f1.exists() and not f1.with_suffix(".json").exists()
+        assert not f2.exists()
+        assert (frames_dir / DISCARDED_SUBDIR_NAME / "sub" / "f1.jpg").is_file()
+        assert (frames_dir / DISCARDED_SUBDIR_NAME / "sub" / "f1.json").is_file()
+        assert (frames_dir / DISCARDED_SUBDIR_NAME / "sub" / "f2.jpg").is_file()
+        assert tab.file_list.count() == 1
+        assert tab.current_image_path() == f3.resolve()
+        assert "隔离区 3 张" in tab.discard_bar_label.full_text()
+        assert tab.undo_discard_btn.text() == "撤销(2)"
+
+        # 下游数据准备与智能标注自动忽略 _discarded/ 中全部 3 张图
+        assert [p.resolve() for p in collect_review_images(frames_dir, recursive=True)] == [f3.resolve()]
+        ds_summary = scan_dataset(DatasetBuildConfig(images_dir=frames_dir, recursive=True))
+        assert ds_summary.total_images == 1
+        assert ds_summary.discarded_images == 3
+        assert ds_summary.warnings == []
+
+        # 4) 剔除最后 1 张后画布干净清空，且按 Ctrl+Alt+Z 仍可逐批撤销直至空隔离目录自动移除
+        tab.discard_img_btn.click()
+        qt_app.processEvents()
+        assert tab.file_list.count() == 0
+        assert tab._doc is None
+        assert tab.discard_bar.isVisible() is True
+        assert "隔离区 4 张" in tab.discard_bar_label.full_text()
+
+        # 第一次 Ctrl+Alt+Z：恢复 f3
+        QTest.keyClick(
+            tab.canvas,
+            Qt.Key.Key_Z,
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier,
+        )
+        qt_app.processEvents()
+        assert f3.is_file() and tab.file_list.count() == 1 and tab.current_image_path() == f3.resolve()
+
+        # 第二次点击撤销按钮：批量恢复 sub/f1 与 sub/f2（含 f1.json）
+        tab.undo_discard_btn.click()
+        qt_app.processEvents()
+        assert f1.is_file() and f1.with_suffix(".json").is_file() and f2.is_file()
+        assert tab.file_list.count() == 3
+        assert tab.current_image_path() == f1.resolve()
+
+        # 第三次 Ctrl+Alt+Z：恢复 f0 与 f0.json，隔离目录变空自动清除，状态条自动隐藏
+        QTest.keyClick(
+            tab.canvas,
+            Qt.Key.Key_Z,
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier,
+        )
+        qt_app.processEvents()
+        assert f0.is_file() and f0.with_suffix(".json").is_file()
+        assert tab.file_list.count() == 4
+        assert tab.current_image_path() == f0.resolve()
+        assert not (frames_dir / DISCARDED_SUBDIR_NAME).exists()
+        assert tab.discard_bar.isVisible() is False
+
+        # 5) 剔除一张后直接打开 _discarded/ 目录查看：可正常浏览，但「剔除」按钮置灰防止套娃
+        tab.discard_images([f3])
+        qt_app.processEvents()
+        discard_dir = frames_dir / DISCARDED_SUBDIR_NAME
+        assert tab.open_directory(discard_dir) is True
+        qt_app.processEvents()
+        assert tab.file_list.count() == 1
+        assert tab.discard_img_btn.isEnabled() is False
+        assert "不可嵌套剔除" in tab.discard_img_btn.toolTip()
+
+        # 6) 快捷键速查表包含 Ctrl+Del 与 Ctrl+Alt+Z
+        shortcut_keys = {k for _g, items in WORKBENCH_SHORTCUT_GROUPS for k, _d in items}
+        assert "Ctrl+Del" in shortcut_keys
+        assert "Ctrl+Alt+Z" in shortcut_keys
+    finally:
+        assert win.labeling_tab.prepare_for_close() is True
+        win.close()

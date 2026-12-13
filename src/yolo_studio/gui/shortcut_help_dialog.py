@@ -24,6 +24,8 @@ WORKBENCH_SHORTCUT_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] =
         (
             ("A / D", "上一张 / 下一张图片"),
             ("F", "确认通过当前图并跳到下一张（0 框保存为空图负样本）"),
+            ("Ctrl+Del", "将当前图（或列表多选图）移入 _discarded/ 隔离区"),
+            ("Ctrl+Alt+Z", "撤销上次图片剔除（从 _discarded/ 恢复）"),
             ("I / Shift+I", "标记或编辑当前图问题备注 / 跳到下一张问题图"),
             ("Ctrl+S", "立即保存当前图片标注"),
             ("Ctrl+Z / Ctrl+Y", "撤销 / 重做"),

@@ -30,6 +30,8 @@ from PIL import Image
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 SPLIT_NAMES = ("train", "val", "test")
+# 工作台软剔除图片使用的默认隔离目录名；递归扫描全链路默认自动忽略该目录及其子树
+DISCARDED_SUBDIR_NAME = "_discarded"
 
 
 class AnnotationFormat(str, Enum):
@@ -78,7 +80,8 @@ class DatasetScanSummary:
     计数口径：
         `annotated_images` 为至少含 1 个有效框的图片数；`unannotated_images` 为无有效框的图片数，
         其中 `negative_images` 张属于显式负样本（见 `LabeledSample.is_negative`）；
-        `excluded_images` 为递归扫描时因位于 `exclude_subdirs` 中而被排除、不计入 `total_images` 的图片数。
+        `excluded_images` 为递归扫描时因位于 `exclude_subdirs` 中而被排除、不计入 `total_images` 的图片数；
+        `discarded_images` 为递归扫描时因位于 `_discarded` 隔离区而被自动忽略的图片数（不计入 `total_images` 与 `warnings`）。
     """
 
     detected_format: str
@@ -92,6 +95,7 @@ class DatasetScanSummary:
     warnings: list[str] = field(default_factory=list)
     negative_images: int = 0
     excluded_images: int = 0
+    discarded_images: int = 0
 
 
 @dataclass
@@ -149,19 +153,28 @@ class DatasetBuildResult:
 
 
 def find_images(
-    images_dir: Path, recursive: bool, exclude_subdirs: tuple[str, ...] | set[str] = ()
+    images_dir: Path,
+    recursive: bool,
+    exclude_subdirs: tuple[str, ...] | set[str] = (),
+    *,
+    ignore_discarded: bool = True,
 ) -> list[Path]:
     """按路径排序返回目录中的图片文件列表（只读）。
 
     `recursive=True` 时递归扫描子目录，并排除相对 `images_dir` 路径中任一层目录名命中
-    `exclude_subdirs` 的图片；非递归模式只扫描顶层，`exclude_subdirs` 不生效。
-    同时供 `core.mllm_reviewer` 复用。
+    `exclude_subdirs` 的图片；当 `ignore_discarded=True`（默认）时，同时自动忽略
+    相对路径中任一层名为 `_discarded` 的工作台隔离区子目录。
+    若调用方显式将 `_discarded` 目录本身作为 `images_dir` 打开，其内部文件的相对路径不含
+    `_discarded`，仍可正常扫描查看。非递归模式只扫描顶层，`exclude_subdirs` 不生效。
+    同时供 `core.annotation_io` 与 `core.mllm_reviewer` 复用。
     """
     if not recursive:
         return sorted(
             p for p in images_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
         )
     excluded = set(exclude_subdirs)
+    if ignore_discarded:
+        excluded.add(DISCARDED_SUBDIR_NAME)
     found: list[Path] = []
     for p in images_dir.rglob("*"):
         if not p.is_file() or p.suffix.lower() not in IMAGE_EXTENSIONS:
@@ -173,12 +186,23 @@ def find_images(
 
 
 def _count_excluded_images(images_dir: Path, exclude_subdirs: tuple[str, ...]) -> int:
-    """统计递归扫描时因 `exclude_subdirs` 被排除的图片数量，用于告警提示。"""
+    """统计递归扫描时因 `exclude_subdirs` 被排除的图片数量（不含 `_discarded` 隔离区），用于告警提示。"""
     if not exclude_subdirs:
         return 0
-    total = len(find_images(images_dir, recursive=True))
-    kept = len(find_images(images_dir, recursive=True, exclude_subdirs=exclude_subdirs))
-    return total - kept
+    total = len(find_images(images_dir, recursive=True, ignore_discarded=True))
+    kept = len(
+        find_images(
+            images_dir, recursive=True, exclude_subdirs=exclude_subdirs, ignore_discarded=True
+        )
+    )
+    return max(0, total - kept)
+
+
+def _count_discarded_images(images_dir: Path) -> int:
+    """统计递归扫描时因位于 `_discarded` 隔离区而被自动忽略的图片数量。"""
+    total_with_discarded = len(find_images(images_dir, recursive=True, ignore_discarded=False))
+    active_only = len(find_images(images_dir, recursive=True, ignore_discarded=True))
+    return max(0, total_with_discarded - active_only)
 
 
 @dataclass
@@ -187,23 +211,26 @@ class ImageCountPreview:
 
     字段说明：
         `top_level`：目录顶层（不含子目录）的图片数。
-        `total`：含所有子目录的图片总数（含 `excluded`）。
+        `total`：含所有子目录的有效图片总数（含 `excluded`，不含 `_discarded` 隔离区中的图片）。
         `excluded`：位于 `exclude_subdirs` 命中目录中的图片数，口径与 `find_images` 一致。
         `truncated`：累计文件数达到 `limit` 后提前停止，此时各计数为下限值。
+        `discarded`：位于 `_discarded` 隔离区子目录中被自动忽略的图片数。
     """
 
     top_level: int = 0
     total: int = 0
     excluded: int = 0
     truncated: bool = False
+    discarded: int = 0
 
 
 def preview_image_counts(
     images_dir: Path, exclude_subdirs: tuple[str, ...] = (), limit: int = 200_000
 ) -> ImageCountPreview:
-    """遍历目录统计顶层与递归图片数，供界面实时显示“勾选递归扫描后会多出多少张图片”。
+    """遍历目录统计顶层、递归有效图片数与隔离区图片数，供界面实时显示“勾选递归扫描后会多出多少张图片”。
 
-    只按扩展名计数，不打开图片或标注文件；遍历过的文件条目达到 `limit` 时停止并标记 `truncated`，
+    只按扩展名计数，不打开图片或标注文件；位于 `_discarded` 子树中的图片单独计入 `discarded`
+    而不计入 `total` / `excluded`；遍历过的文件条目达到 `limit` 时停止并标记 `truncated`，
     避免误选磁盘根目录等超大目录时长时间卡住主线程。目录不存在或无法读取时返回全零结果。
     """
     result = ImageCountPreview()
@@ -212,13 +239,21 @@ def preview_image_counts(
     try:
         for dirpath, _dirnames, filenames in os.walk(images_dir):
             rel_parts = Path(dirpath).relative_to(images_dir).parts
-            in_excluded = bool(excluded) and any(part in excluded for part in rel_parts)
+            in_discarded = DISCARDED_SUBDIR_NAME in rel_parts
+            in_excluded = (
+                (not in_discarded)
+                and bool(excluded)
+                and any(part in excluded for part in rel_parts)
+            )
             for name in filenames:
                 seen += 1
                 if seen > limit:
                     result.truncated = True
                     return result
                 if Path(name).suffix.lower() not in IMAGE_EXTENSIONS:
+                    continue
+                if in_discarded:
+                    result.discarded += 1
                     continue
                 result.total += 1
                 if not rel_parts:
@@ -438,11 +473,16 @@ def scan_dataset(config: DatasetBuildConfig) -> DatasetScanSummary:
     images = find_images(config.images_dir, recursive=config.recursive, exclude_subdirs=exclude)
     warnings: list[str] = []
     excluded_count = _count_excluded_images(config.images_dir, exclude)
+    discarded_count = _count_discarded_images(config.images_dir) if config.recursive else 0
     if excluded_count:
         warnings.append(
             f"已按设置排除子目录 {list(exclude)} 中的 {excluded_count} 张图片（未纳入统计与数据集）。"
         )
     if not images:
+        if discarded_count:
+            raise ValueError(
+                f"在目录中未找到有效图片文件（另有 {discarded_count} 张位于 {DISCARDED_SUBDIR_NAME} 隔离区）: {config.images_dir}"
+            )
         raise ValueError(f"在目录中未找到图片文件: {config.images_dir}")
 
     known_classes = _load_classes_file(
@@ -550,6 +590,7 @@ def scan_dataset(config: DatasetBuildConfig) -> DatasetScanSummary:
         warnings=warnings,
         negative_images=negative_count,
         excluded_images=excluded_count,
+        discarded_images=discarded_count,
     )
 
 

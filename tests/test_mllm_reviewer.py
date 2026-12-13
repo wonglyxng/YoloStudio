@@ -648,6 +648,15 @@ def test_collect_review_images_skips_output_inside_recursive_input(tmp_path: Pat
     assert len(collect_review_images(root, True, root)) == 3
     assert len(collect_review_images(out_inside, True, root)) == 1
 
+    # 工作台软剔除的 _discarded 隔离区图片应始终被自动忽略
+    _write_img(root / "_discarded" / "bad1.jpg", (64, 48))
+    _write_img(root / "video-001" / "_discarded" / "bad2.jpg", (64, 48))
+    assert {p.relative_to(root).as_posix() for p in collect_review_images(root, True, out_inside)} == {
+        "video-001/a.jpg",
+        "video-002/b.jpg",
+    }
+    assert count_review_images(root, recursive=True, output_dir=out_inside) == 2
+
 
 def test_cli_review_default_output_and_source_mode_hints() -> None:
     """验证 CLI `review` 默认输出路径已统一为 `data/smart_labeled`，且模式与收框提示词均不含混用的 `MLLM` 字样。"""

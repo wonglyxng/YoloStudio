@@ -44,6 +44,7 @@ from PyQt6.QtWidgets import (
 )
 
 from yolo_studio.core.dataset_converter import (
+    DISCARDED_SUBDIR_NAME,
     AnnotationFormat,
     DatasetBuildConfig,
     DatasetBuildResult,
@@ -441,6 +442,7 @@ class DatasetTab(QWidget):
             return
         self._param_revision += 1
         self._refresh_send_btn()
+        self._refresh_scope_counts()
         self._set_status(
             "检测到「2. 标注工作台」已更新标注文件，可点击「扫描标注统计」刷新分布。", "warn"
         )
@@ -527,20 +529,31 @@ class DatasetTab(QWidget):
             msg = f"共 {kept}{more} 张图片（含子目录）"
             if self.exclude_need_review_chk.isChecked() and counts.excluded:
                 msg += f"；已排除 {BUCKET_NEED_REVIEW} 中的 {counts.excluded} 张"
+            if counts.discarded:
+                msg += f"；已自动忽略 {DISCARDED_SUBDIR_NAME} 中的 {counts.discarded} 张"
             self._set_scope_hint(msg, "ok" if kept else "error")
         elif counts.top_level == 0 and nested > 0:
             self._set_scope_hint(
                 f"顶层没有图片，子目录中有 {nested}{more} 张，请勾选「包含子目录」。", "warn"
             )
         elif counts.top_level == 0:
-            self._set_scope_hint("该目录及子目录中没有图片。", "error")
+            if counts.discarded:
+                self._set_scope_hint(
+                    f"该目录及子目录中没有待使用图片（另有 {counts.discarded} 张位于 {DISCARDED_SUBDIR_NAME} 隔离区）。",
+                    "error",
+                )
+            else:
+                self._set_scope_hint("该目录及子目录中没有图片。", "error")
         elif nested > 0:
             self._set_scope_hint(
                 f"共 {counts.top_level} 张图片（仅顶层）；子目录另有 {nested}{more} 张，勾选「包含子目录」可一并纳入。",
                 "info",
             )
         else:
-            self._set_scope_hint(f"共 {counts.top_level}{more} 张图片。", "ok")
+            msg = f"共 {counts.top_level}{more} 张图片。"
+            if counts.discarded:
+                msg = f"共 {counts.top_level}{more} 张图片（已自动忽略 {DISCARDED_SUBDIR_NAME} 中的 {counts.discarded} 张）。"
+            self._set_scope_hint(msg, "ok")
 
     def _set_scope_hint(self, text: str, level: str) -> None:
         self.scope_hint.setText(text)
@@ -628,6 +641,10 @@ class DatasetTab(QWidget):
             status += f"；有 {warn_count} 条告警，详见下方日志"
         self._finish_status(status, "warn" if warn_count else "ok")
 
+        if summary.discarded_images:
+            self._append_log(
+                f"已自动忽略 {DISCARDED_SUBDIR_NAME} 隔离区中的 {summary.discarded_images} 张已剔除图片。"
+            )
         if summary.warnings:
             self._append_log("发现以下告警：")
             self._append_warnings(summary.warnings, prefix="- ")

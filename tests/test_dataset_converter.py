@@ -274,5 +274,43 @@ def test_preview_image_counts_top_nested_and_excluded(tmp_path: Path) -> None:
 
     res = preview_image_counts(root, ("need_review",))
     assert (res.top_level, res.total, res.excluded, res.truncated) == (1, 4, 1, False)
+    assert res.discarded == 0
     assert preview_image_counts(tmp_path / "missing").total == 0
     assert preview_image_counts(root, limit=2).truncated
+
+
+def test_discarded_subdir_ignored_across_preview_scan_and_build(tmp_path: Path) -> None:
+    """验证 `_discarded` 隔离区图片在预览、扫描与构建数据集全链路自动忽略且不触发告警。"""
+    root = tmp_path / "dataset_src"
+    kept1 = root / "v1" / "keep1.jpg"
+    kept2 = root / "v1" / "keep2.jpg"
+    disc_top = root / "_discarded" / "bad1.jpg"
+    disc_nested = root / "v1" / "_discarded" / "bad2.jpg"
+    for p in (kept1, kept2, disc_top, disc_nested):
+        _write_dummy_image(p)
+        _write_json_ann(p, [_rect("person" if "keep" in p.name else "junk_cls")])
+
+    preview = preview_image_counts(root, ("need_review",))
+    assert preview.total == 2
+    assert preview.excluded == 0
+    assert preview.discarded == 2
+
+    cfg = DatasetBuildConfig(
+        images_dir=root,
+        output_dir=tmp_path / "yolo_out",
+        recursive=True,
+        train_ratio=0.5,
+        val_ratio=0.5,
+    )
+    summary = scan_dataset(cfg)
+    assert summary.total_images == 2
+    assert summary.discarded_images == 2
+    assert summary.excluded_images == 0
+    assert summary.warnings == []
+    assert summary.classes == ["person"]
+
+    res = build_yolo_dataset(cfg)
+    assert res.train_count + res.val_count == 2
+    assert res.classes == ["person"]
+    built_names = {p.name for p in (tmp_path / "yolo_out" / "images").rglob("*.jpg")}
+    assert built_names == {"keep1.jpg", "keep2.jpg"}
