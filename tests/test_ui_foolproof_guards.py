@@ -673,14 +673,64 @@ def test_review_tab_sam_device_visibility_precheck_and_busy_report_lock(
         assert started_configs[-1].box_refine_mode == BoxRefineMode.SAM_LOCAL
         assert started_configs[-1].allowed_classes == ["person", "helmet"]
 
-        # 切回基准模型模式后，全部策略与收框下拉项恢复可用
+        # 切回基准模型模式：默认纯本地免 LLM（仅开放 OFF / SAM_LOCAL，且 SAM_LOCAL 锁定全量收紧）；
+        # 勾选「启用 LLM 二次质检」后恢复全部策略与收框下拉项并要求有效 LLM 凭据
         tab._on_failed("reset")
         tab.source_mode_combo.setCurrentIndex(0)
         qt_app.processEvents()
+        assert tab.yolo_llm_review_chk.isHidden() is False
+        assert tab.yolo_llm_review_chk.isChecked() is False
+        assert tab.sam3_llm_review_chk.isHidden() is True
+        assert tab.llm_group.isEnabled() is False
+        assert tab.start_btn.text() == "开始基准模型预标"
+        assert "自动通过" in tab.high_conf_label.text()
+        assert tab.high_conf_spin.isEnabled() is True
+        assert tab.check_missing_chk.isEnabled() is False
+        assert tab.guideline_edit.isEnabled() is False
+        assert tab.classes_edit.isEnabled() is False
+        assert refine_model.item(tab.refine_mode_combo.findData(BoxRefineMode.OFF)).isEnabled() is True
+        assert refine_model.item(tab.refine_mode_combo.findData(BoxRefineMode.SAM_LOCAL)).isEnabled() is True
+        assert refine_model.item(tab.refine_mode_combo.findData(BoxRefineMode.FLAG_LOOSE)).isEnabled() is False
+        assert refine_model.item(tab.refine_mode_combo.findData(BoxRefineMode.MLLM_CROP)).isEnabled() is False
+        assert tab.sam_refine_all_chk.isChecked() is True
+        assert tab.sam_refine_all_chk.isEnabled() is False
+
+        # 纯本地基准模型模式清空 Gemini API Key 仍可直接启动（支持叠加本地 SAM 收框）
+        fake_best_pt = tmp_path / "best.pt"
+        fake_best_pt.write_bytes(b"best")
+        tab.weights_picker.setText(str(fake_best_pt))
+        tab.settings_store.update(
+            provider=MllmProvider.GEMINI,
+            base_url="",
+            model_name=GEMINI_MODELS[0][0],
+            api_key="",
+        )
+        prev_started = len(started_configs)
+        tab._on_start()
+        assert len(started_configs) == prev_started + 1
+        assert started_configs[-1].source_mode == ReviewSourceMode.YOLO_PREDICT
+        assert started_configs[-1].yolo_enable_llm_review is False
+        assert started_configs[-1].box_refine_mode == BoxRefineMode.SAM_LOCAL
+
+        # 勾选基准模型「启用 LLM 二次质检」后激活分组 2、恢复全部收框模式，且缺 Key 时拦截
+        tab._on_failed("reset")
+        tab.yolo_llm_review_chk.setChecked(True)
+        qt_app.processEvents()
+        assert tab.llm_group.isEnabled() is True
+        assert tab.start_btn.text() == "开始 LLM 智能标注"
         assert tab.check_missing_chk.isEnabled() is True
         assert tab.sam_refine_all_chk.isEnabled() is True
+        assert tab.guideline_edit.isEnabled() is True
+        assert tab.classes_edit.isEnabled() is True
         assert refine_model.item(tab.refine_mode_combo.findData(BoxRefineMode.FLAG_LOOSE)).isEnabled() is True
         assert refine_model.item(tab.refine_mode_combo.findData(BoxRefineMode.MLLM_CROP)).isEnabled() is True
+        warnings.clear()
+        prev_started = len(started_configs)
+        tab._on_start()
+        assert len(started_configs) == prev_started
+        assert any("GEMINI_API_KEY" in m for m in warnings)
+        tab.yolo_llm_review_chk.setChecked(False)
+        qt_app.processEvents()
 
         # 7) SAM 3 文本自动标注模式：默认纯本地禁用 LLM 配置且免 API Key 启动；勾选 LLM 二次质检后恢复校验
         sam3_idx = tab.source_mode_combo.findData(ReviewSourceMode.SAM3_TEXT)
@@ -690,6 +740,7 @@ def test_review_tab_sam_device_visibility_precheck_and_busy_report_lock(
 
         assert tab.weights_picker.isHidden() is False
         assert tab.yolo_params_widget.isHidden() is False
+        assert tab.yolo_llm_review_chk.isHidden() is True
         assert tab.sam3_llm_review_chk.isHidden() is False
         assert tab.ann_picker.isHidden() is True
         assert tab.llm_group.isEnabled() is False
@@ -702,8 +753,6 @@ def test_review_tab_sam_device_visibility_precheck_and_busy_report_lock(
         # 训练回填 best.pt 在 SAM 3 模式下不覆写用户指定的 sam3.pt，但切回基准模型模式后可自动恢复 best.pt
         fake_sam3_pt = tmp_path / "sam3.pt"
         fake_sam3_pt.write_bytes(b"sam3")
-        fake_best_pt = tmp_path / "best.pt"
-        fake_best_pt.write_bytes(b"best")
         tab.weights_picker.setText(str(fake_sam3_pt))
         tab.set_weights_path(str(fake_best_pt))
         assert Path(tab.weights_picker.text()) == fake_sam3_pt

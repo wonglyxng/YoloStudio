@@ -1119,15 +1119,26 @@ def test_review_tab_box_refine_filters_history_report_and_persistence(
 
     tab1 = MllmReviewTab(workspace_root=tmp_path, device_info=gpu_info)
     try:
-        # 1) 默认输出目录、工作模式说明、环境变量缺失提示、目录计数与全局 AI 摘要卡片
+        # 1) 默认输出目录、默认纯本地基准模型模式与勾选 LLM 二次质检后的全局 AI 摘要卡片
         assert Path(tab1.output_picker.text()) == (tmp_path / "data" / "smart_labeled").resolve()
-        assert tab1.start_btn.text() == "开始 LLM 智能标注"
+        assert tab1.yolo_llm_review_chk.isChecked() is False
+        assert tab1.yolo_conf_spin.value() == pytest.approx(0.25)
+        assert tab1.start_btn.text() == "开始基准模型预标"
         assert "基准 .pt" in tab1.source_mode_hint_label.text()
+        assert "纯本地基准模型" in tab1.llm_summary_label.text()
+        assert tab1.llm_group.isEnabled() is False
+        assert "自动通过" in tab1.high_conf_label.text()
+        assert tab1.high_conf_spin.minimumWidth() >= 100  # 防止 Win11 并排箭头截断两位小数
+        assert tab1.ann_picker.isHidden() is True
+
+        # 勾选基准模型「启用 LLM 二次质检」后激活全局 AI 摘要卡片与缺失环境变量提示
+        tab1.yolo_llm_review_chk.setChecked(True)
+        qt_app.processEvents()
+        assert tab1.llm_group.isEnabled() is True
+        assert tab1.start_btn.text() == "开始 LLM 智能标注"
         assert "Google Gemini" in tab1.llm_summary_label.text()
         assert "AI 设置" in tab1.open_ai_settings_btn.text()
         assert "未检测到环境变量 GEMINI_API_KEY" in tab1.api_key_status_label.text()
-        assert tab1.high_conf_spin.minimumWidth() >= 100  # 防止 Win11 并排箭头截断两位小数
-        assert tab1.ann_picker.isHidden() is True
 
         tab1.set_images_dir(str(in_dir))
         assert "3 张图片" in tab1.images_count_label.text()
@@ -1233,7 +1244,7 @@ def test_review_tab_box_refine_filters_history_report_and_persistence(
         assert len(emitted) == 1
         assert emitted[0][2].endswith("b_tight.jpg")
 
-        # 5) 持久化策略（含 max_images；手动填入的明文 API Key 不落盘）
+        # 5) 持久化策略（含 yolo_enable_llm_review 与 max_images；手动填入的明文 API Key 不落盘）
         tab1.refine_mode_combo.setCurrentIndex(sam_idx)
         tab1.sam_refine_all_chk.setChecked(True)
         tab1.max_images_spin.setValue(5)
@@ -1248,6 +1259,7 @@ def test_review_tab_box_refine_filters_history_report_and_persistence(
     tab2 = MllmReviewTab(workspace_root=tmp_path, device_info=gpu_info)
     try:
         tab2.restore_settings(settings)
+        assert tab2.yolo_llm_review_chk.isChecked() is True
         assert tab2.refine_mode_combo.currentData() == BoxRefineMode.SAM_LOCAL
         assert tab2.sam_refine_all_chk.isChecked() is True
         assert tab2.sam_row_widget.isHidden() is False
@@ -2237,7 +2249,11 @@ def test_global_settings_dialog_syncs_ai_sam_and_general_preferences_across_tabs
         finally:
             dlg.close()
 
-        # 验证 Tab 3（自动智能标注）与 Tab 2（标注工作台）共用同一套 AI 与 SAM 配置
+        # 验证 Tab 3（自动智能标注）与 Tab 2（标注工作台）共用同一套 AI 与 SAM 配置；
+        # 基准模型模式默认纯本地不调用 LLM，勾选「启用 LLM 二次质检」后立即显示全局 AI 摘要与凭据状态
+        assert "纯本地基准模型" in win.review_tab.llm_summary_label.text()
+        win.review_tab.yolo_llm_review_chk.setChecked(True)
+        qt_app.processEvents()
         assert "OpenAI 官方" in win.review_tab.llm_summary_label.text()
         assert "high" in win.review_tab.llm_summary_label.text()
         assert "手动填写的 API Key" in win.review_tab.api_key_status_label.text()

@@ -1,9 +1,10 @@
-"""基于多模态大语言模型（LLM）的智能标注、质检精修与漏标发现引擎。
+"""基于基准模型、SAM 3 与多模态大语言模型（LLM）的智能标注、质检精修与漏标发现引擎。
 
 职责：
-    串联“候选框发现（基准 YOLO 模型低阈值推理、读取已有 X-AnyLabeling `.json`、LLM 零样本直接标注，
-    或本地 SAM 3 文本概念自动标注）→ 带编号总览图与局部裁剪图渲染（零样本模式直接发送干净原图）→
-    多模态大模型结构化识别与质检精修（纯本地 SAM 3 模式可跳过 LLM）→ 决策合并去重与可选本地 SAM 像素级收边 →
+    串联“候选框发现（基准 YOLO 模型本地预标、读取已有 X-AnyLabeling `.json`、LLM 零样本直接标注，
+    或本地 SAM 3 文本概念自动标注）→ 带编号总览图与局部裁剪图渲染（纯本地模式与零样本模式按需跳过）→
+    可选多模态大模型结构化识别与质检精修（纯本地基准模型与 SAM 3 模式默认跳过 LLM）→
+    决策合并去重与可选本地 SAM 像素级收边 →
     结果分流落盘（`auto_passed` / `llm_fixed` / `need_review`）与前后对比图生成”。
 
 运行环境：
@@ -66,7 +67,7 @@ class ReviewSourceMode(str, Enum):
 
 
 SOURCE_MODE_ITEMS: list[tuple[ReviewSourceMode, str]] = [
-    (ReviewSourceMode.YOLO_PREDICT, "基准模型预标 + LLM 质检精修（推荐）"),
+    (ReviewSourceMode.YOLO_PREDICT, "基准模型预标（本地免费 / 可选 LLM 质检，推荐）"),
     (ReviewSourceMode.EXISTING_JSON, "已有标注 (.json) + LLM 质检精修"),
     (ReviewSourceMode.LLM_ZERO_SHOT, "LLM 零样本直接标注（冷启动，无需模型）"),
     (ReviewSourceMode.SAM3_TEXT, "SAM 3 文本自动标注（本地免费 / 可选 LLM 质检）"),
@@ -74,8 +75,8 @@ SOURCE_MODE_ITEMS: list[tuple[ReviewSourceMode, str]] = [
 
 SOURCE_MODE_HINTS: dict[ReviewSourceMode, str] = {
     ReviewSourceMode.YOLO_PREDICT: (
-        "先用基准 .pt 低阈值推理拉高召回，再由 LLM 剔除误检、改类、补漏与收框；"
-        "尚无模型时可切换「LLM 零样本直接标注」或「SAM 3 文本自动标注」冷启动。"
+        "加载本地基准 .pt 直接批量预标，默认纯本地零 API 费用按置信度分流（可叠加「本地 SAM 像素级收紧」，0 框图直接归入 auto_passed）；"
+        "勾选「启用 LLM 二次质检」即可压低阈值拉高召回，由 LLM 剔除误检、改类、补漏与收框。"
     ),
     ReviewSourceMode.EXISTING_JSON: (
         "读取已有 X-AnyLabeling .json 标注，由 LLM 质检、补漏与收框，并将疑难样本分流到 need_review。"
@@ -86,7 +87,7 @@ SOURCE_MODE_HINTS: dict[ReviewSourceMode, str] = {
     ),
     ReviewSourceMode.SAM3_TEXT: (
         "加载本地 sam3.pt，按「目标类别清单」（支持“类别名=英文提示词”如 头盔=safety helmet）直接输出像素级贴边框；"
-        "默认纯本地零 API 费用，勾选「启用 LLM 二次质检」即可叠加复杂业务规则删误检、改类与补漏。"
+        "默认纯本地零 API 费用按置信度分流（0 框图直接归入 auto_passed），勾选「启用 LLM 二次质检」即可叠加复杂业务规则删误检、改类与补漏。"
     ),
 }
 
@@ -598,8 +599,12 @@ class MllmReviewConfig:
         `provider` / `reasoning_effort`：多模态大模型接口提供方（`gemini` / `openai` / `openai_compat`）
             与统一思考/推理深度级别（默认 `auto` 遵循模型默认，不额外下发推理参数）。
         `yolo_conf` / `yolo_iou` / `high_conf_skip`：置信度与 IoU 阈值，取值范围 `(0, 1]`；
-            仅当已有候选框非空、所有框均具有不低于 `high_conf_skip` 的置信度、`check_missing=False`
-            且未启用要求全框收紧的边框修正时跳过 LLM。
+            在纯本地基准模型预标或纯本地 SAM 3 模式下，所有检出框均不低于 `high_conf_skip` 时自动通过
+            （0 框图直接归入 `auto_passed` 且不写空 `.json`），存在低置信度框或 SAM 收框超门禁时转入 `need_review`；
+            在启用 LLM 质检模式下，仅当已有候选框非空、所有框均具有不低于 `high_conf_skip` 的置信度、
+            `check_missing=False` 且未启用要求全框收紧的边框修正时跳过 LLM。
+        `yolo_enable_llm_review` / `sam3_enable_llm_review`：分别控制 `YOLO_PREDICT` 与 `SAM3_TEXT` 模式是否叠加
+            LLM 二次质检（均默认 `False`，纯本地零 API 费用运行）。
         `box_refine_mode`：边框紧贴标准化修正模式（`off` / `flag_loose` / `mllm_crop` / `sam_local`）。
         `sam_model_name` / `sam_refine_all_kept`：本地 SAM 收框使用的权重与触发范围（默认仅收紧过松框）。
         `refine_min_area_ratio` / `refine_min_iou`：自动收框安全门禁下限，超限时保留原框并转 `need_review`。
@@ -617,7 +622,7 @@ class MllmReviewConfig:
     source_mode: ReviewSourceMode = ReviewSourceMode.YOLO_PREDICT
     annotations_dir: Path | None = None
     weights_path: Path | None = None
-    yolo_conf: float = 0.12
+    yolo_conf: float = 0.25
     yolo_iou: float = 0.60
     yolo_imgsz: int = 640
     yolo_device: str = "0"
@@ -643,6 +648,7 @@ class MllmReviewConfig:
     box_refine_mode: BoxRefineMode = BoxRefineMode.OFF
     sam_model_name: str = "sam2.1_t.pt"
     sam_refine_all_kept: bool = False
+    yolo_enable_llm_review: bool = False
     sam3_enable_llm_review: bool = False
     refine_min_area_ratio: float = 0.15
     refine_min_iou: float = 0.25
@@ -3329,8 +3335,9 @@ def _discover_yolo_candidates(
 
     ensure_torch_cpu_threads()
     if log_callback:
+        infer_desc = "低阈值预标推理" if config.yolo_enable_llm_review else "本地预标推理"
         log_callback(
-            f"正在使用基准模型 {config.weights_path.name} 对 {len(images)} 张图片执行低阈值推理 (conf={config.yolo_conf})..."
+            f"正在使用基准模型 {config.weights_path.name} 对 {len(images)} 张图片执行{infer_desc} (conf={config.yolo_conf})..."
         )
     model = YOLO(str(config.weights_path))
     model_names = [str(v) for _, v in sorted(model.names.items())] if isinstance(model.names, dict) else []
@@ -3627,14 +3634,20 @@ def format_record_detail_summary(record: ImageReviewRecord) -> str:
             parts.append(f"已收框 #{b.box_id}[{b.label}]{reason}")
 
     if record.missing_note and not _is_redundant_error_note(record.error, record.missing_note):
-        parts.append(f"漏标提示：{record.missing_note}")
+        note_prefix = "复核提示：" if (record.skipped_mllm and not record.has_missing) else "漏标提示："
+        parts.append(f"{note_prefix}{record.missing_note}")
     elif record.has_missing and not record.error and not any(b.status == "llm_added" for b in record.after_boxes):
         parts.append("检测到疑似漏标，请人工核查")
 
     if not parts:
         if record.skipped_mllm:
             if not record.before_boxes and record.after_boxes:
-                return f"SAM 3 自动标注检出 {len(record.after_boxes)} 个高置信度目标，自动通过"
+                first_reason = record.after_boxes[0].reason
+                if first_reason.startswith("SAM 3"):
+                    return f"SAM 3 自动标注检出 {len(record.after_boxes)} 个高置信度目标，自动通过"
+                return f"基准模型预标检出 {len(record.after_boxes)} 个高置信度目标，自动通过"
+            if not record.before_boxes and not record.after_boxes:
+                return "未检出目标（0 框，自动通过，未写出 .json）"
             return f"高置信度/空框跳过 LLM（共 {len(record.after_boxes)} 框）"
         return f"全部 {len(record.after_boxes)} 个目标核验通过，无删改或漏标"
     return "；".join(parts)
@@ -3725,6 +3738,7 @@ def load_review_report(report_or_dir: Path) -> MllmReviewResult:
                 loose_flagged_count=int(item.get("loose_flagged", 0) or 0),
                 has_missing=bool(item.get("has_missing", False)),
                 missing_note=str(item.get("missing_note") or ""),
+                skipped_mllm=bool(item.get("skipped_mllm", False)),
                 error=str(item.get("error") or ""),
                 elapsed_sec=elapsed_sec,
             )
@@ -3877,8 +3891,10 @@ def run_mllm_review(
         在 `YOLO_PREDICT` 模式下需存在有效基准 `weights_path`，在 `EXISTING_JSON` 模式下需存在标注目录，
         在 `LLM_ZERO_SHOT` 模式下必须提供非空 `allowed_classes`，
         在 `SAM3_TEXT` 模式下必须提供非空 `allowed_classes` 与有效的本地 `sam3.pt`（或测试桩 `sam3_detector_override`）。
-        当 `SAM3_TEXT` 未开启 `sam3_enable_llm_review` 时以纯本地模式运行，不初始化也不调用 LLM 客户端；
-        所有检出框置信度均 >= `high_conf_skip` 且非空时归入 `auto_passed`，存在低置信度框或 0 框时归入 `need_review`。
+        当 `YOLO_PREDICT` 未开启 `yolo_enable_llm_review` 或 `SAM3_TEXT` 未开启 `sam3_enable_llm_review` 时
+        均以纯本地模式运行，不初始化也不调用 LLM 客户端；纯本地模式下 0 框图直接归入 `auto_passed` 且不写出空 `.json`，
+        存在低于 `high_conf_skip` 的低置信度框或本地 SAM 收框超门禁时归入 `need_review`，
+        全部高置信度且完成本地 SAM 贴边收框的图归入 `llm_fixed`，其余高置信度图归入 `auto_passed`。
         单张图片处理异常不会中止整批流程，而是写入 `need_review` 并记录 `error`，同时以节流原子替换持续落盘 `review_report.json`；
         开启 `resume_from_existing` 时会自动复用输出目录中已成功且落盘完整的历史记录并仅重跑剩余及出错图片；
         遇到不可恢复致命错误（鉴权/余额/权限/模型不存在）或连续系统性网络/限流/服务端异常达到 `max_consecutive_errors` 时会触发自动熔断停机并落盘最新进度报告。
@@ -3930,9 +3946,12 @@ def run_mllm_review(
             images, output_names, config
         )
 
+    is_yolo_predict = config.source_mode == ReviewSourceMode.YOLO_PREDICT
     is_zero_shot = config.source_mode == ReviewSourceMode.LLM_ZERO_SHOT
     is_sam3_text = config.source_mode == ReviewSourceMode.SAM3_TEXT
+    yolo_pure_local = is_yolo_predict and not config.yolo_enable_llm_review
     sam3_pure_local = is_sam3_text and not config.sam3_enable_llm_review
+    pure_local = yolo_pure_local or sam3_pure_local
     load_errors: dict[Path, str] = {}
 
     if not pending_images:
@@ -3950,15 +3969,22 @@ def run_mllm_review(
                 raise ValueError(
                     "LLM 零样本直接标注模式必须指定「目标类别清单」（请至少提供一个类别名称或导入 classes.txt）。"
                 )
-    elif config.source_mode == ReviewSourceMode.YOLO_PREDICT:
+    elif is_yolo_predict:
         candidates_map, discovered_classes = _discover_yolo_candidates(
             pending_images, config, log_callback, cancel_event
         )
-        allowed_classes = (
-            [c.strip() for c in config.allowed_classes if c.strip()]
-            or discovered_classes
-            or resumed_classes
-        )
+        if yolo_pure_local:
+            allowed_classes = (
+                discovered_classes
+                or [c.strip() for c in config.allowed_classes if c.strip()]
+                or resumed_classes
+            )
+        else:
+            allowed_classes = (
+                [c.strip() for c in config.allowed_classes if c.strip()]
+                or discovered_classes
+                or resumed_classes
+            )
     elif config.source_mode == ReviewSourceMode.EXISTING_JSON:
         candidates_map, discovered_classes, load_errors = _discover_json_candidates(pending_images, config)
         allowed_classes = (
@@ -3997,6 +4023,12 @@ def run_mllm_review(
                 f"提示：纯本地 SAM 3 模式已输出像素级掩码贴边框，已自动忽略二次边框修正模式 '{effective_refine_mode.value}'。"
             )
         effective_refine_mode = BoxRefineMode.OFF
+    elif yolo_pure_local and effective_refine_mode in {BoxRefineMode.FLAG_LOOSE, BoxRefineMode.MLLM_CROP}:
+        if log_callback:
+            log_callback(
+                f"提示：纯本地基准模型预标模式仅支持关闭或本地 SAM 像素级收紧，已自动忽略边框修正模式 '{effective_refine_mode.value}'。"
+            )
+        effective_refine_mode = BoxRefineMode.OFF
     elif is_zero_shot and effective_refine_mode in {BoxRefineMode.FLAG_LOOSE, BoxRefineMode.MLLM_CROP}:
         if log_callback:
             log_callback(
@@ -4005,7 +4037,7 @@ def run_mllm_review(
         effective_refine_mode = BoxRefineMode.OFF
 
     effective_effort = ReasoningEffort.AUTO
-    if not sam3_pure_local:
+    if not pure_local:
         effective_effort, effort_notice = resolve_effective_reasoning_effort(
             config.provider, config.model_name, config.reasoning_effort
         )
@@ -4019,7 +4051,7 @@ def run_mllm_review(
 
     already_cancelled = _is_stopped()
     client: MllmClient | None = None
-    if pending_images and not sam3_pure_local and not already_cancelled:
+    if pending_images and not pure_local and not already_cancelled:
         client = client_override or build_mllm_client(config)
 
     sam_refiner: BoxRefinerProtocol | None = None
@@ -4047,7 +4079,12 @@ def run_mllm_review(
     if log_callback and pending_images and not already_cancelled:
         refine_desc = effective_refine_mode.value
         effort_desc = effective_effort.value
-        if sam3_pure_local:
+        if yolo_pure_local:
+            log_callback(
+                f"开始纯本地基准模型预标分流（共 {len(pending_images)} 张待处理图，类别: {allowed_classes}，"
+                f"边框修正: {refine_desc}，自动通过阈值 ≥ {config.high_conf_skip:.2f}）..."
+            )
+        elif sam3_pure_local:
             log_callback(
                 f"开始纯本地 SAM 3 自动标注分流（共 {len(pending_images)} 张待处理图，类别: {allowed_classes}，"
                 f"自动通过阈值 ≥ {config.high_conf_skip:.2f}）..."
@@ -4147,12 +4184,14 @@ def run_mllm_review(
 
             img_bgr: np.ndarray | None = None
             response: MllmReviewResponse | None = None
-            if sam3_pure_local:
-                raw_sam3_boxes = before_boxes
+            if pure_local:
+                raw_local_boxes = before_boxes
                 before_boxes = []
                 after_boxes = []
                 has_low_conf = False
-                for b in raw_sam3_boxes:
+                source_prefix = "SAM 3" if sam3_pure_local else "基准模型"
+                ok_tag = "SAM 3 自动标注" if sam3_pure_local else "基准模型预标"
+                for b in raw_local_boxes:
                     conf_val = b.confidence if b.confidence is not None else 0.0
                     is_low = conf_val < config.high_conf_skip
                     if is_low:
@@ -4168,23 +4207,21 @@ def run_mllm_review(
                             confidence=b.confidence,
                             status="kept",
                             reason=(
-                                f"SAM 3 低置信度 (conf={conf_val:.2f} < {config.high_conf_skip:.2f})，建议复核"
+                                f"{source_prefix}低置信度 (conf={conf_val:.2f} < {config.high_conf_skip:.2f})，建议复核"
                                 if is_low
-                                else f"SAM 3 自动标注 (conf={conf_val:.2f})"
+                                else f"{ok_tag} (conf={conf_val:.2f})"
                             ),
                             original_label=b.label,
                         )
                     )
                 kept, relabeled, deleted, added = 0, 0, 0, len(after_boxes)
-                if not after_boxes:
-                    has_missing = True
-                    missing_note = "SAM 3 未检出目标，请人工确认是否为负样本或调低 Conf 阈值"
-                elif has_low_conf:
-                    has_missing = False
-                    missing_note = f"含低置信度目标（< {config.high_conf_skip:.2f}），建议人工复核"
-                else:
-                    has_missing = False
-                    missing_note = ""
+                # 纯本地模式下 0 框图不归入 need_review，直接放行 auto_passed（不写空 .json 避免误当人工确认负样本）
+                has_missing = False
+                missing_note = (
+                    f"含低置信度目标（< {config.high_conf_skip:.2f}），建议人工复核"
+                    if has_low_conf
+                    else ""
+                )
                 skipped_mllm = True
             elif is_zero_shot:
                 assert client is not None
@@ -4318,7 +4355,7 @@ def run_mllm_review(
                     after_boxes,
                     response,
                     sam_refiner,
-                    refine_all_kept=True if is_zero_shot else config.sam_refine_all_kept,
+                    refine_all_kept=True if (is_zero_shot or yolo_pure_local) else config.sam_refine_all_kept,
                     include_llm_added=is_zero_shot,
                     min_area_ratio=config.refine_min_area_ratio,
                     min_iou=config.refine_min_iou,
@@ -4331,12 +4368,17 @@ def run_mllm_review(
             loose_flagged_count = sum(1 for b in after_boxes if b.status == "refine_suspect")
             has_invalid_relabel = any(b.status == "relabel_invalid" for b in after_boxes)
 
-            if sam3_pure_local:
-                all_sam3_high = bool(after_boxes) and all(
-                    (b.confidence is not None and b.confidence >= config.high_conf_skip)
+            if pure_local:
+                has_low_local = any(
+                    (b.confidence is None or b.confidence < config.high_conf_skip)
                     for b in after_boxes
                 )
-                bucket = BUCKET_AUTO_PASSED if all_sam3_high else BUCKET_NEED_REVIEW
+                if has_low_local or loose_flagged_count > 0:
+                    bucket = BUCKET_NEED_REVIEW
+                elif refined_count > 0:
+                    bucket = BUCKET_LLM_FIXED
+                else:
+                    bucket = BUCKET_AUTO_PASSED
             elif has_missing or added > 0 or has_invalid_relabel or loose_flagged_count > 0:
                 bucket = BUCKET_NEED_REVIEW
             elif relabeled > 0 or deleted > 0 or refined_count > 0:
@@ -4346,7 +4388,7 @@ def run_mllm_review(
 
             out_img_path = _copy_image(img_path, bucket)
             out_json_path: Path | None = out_img_path.with_suffix(".json")
-            if after_boxes or config.check_missing or is_zero_shot or sam3_pure_local:
+            if after_boxes or (not pure_local and (config.check_missing or is_zero_shot)):
                 _write_xanylabeling_json(
                     out_json_path,
                     out_img_path.name,
@@ -4418,7 +4460,8 @@ def run_mllm_review(
             "classes": allowed_classes,
             "source_mode": config.source_mode.value,
             "provider": config.provider.value,
-            "reasoning_effort": ReasoningEffort.AUTO.value if sam3_pure_local else effective_effort.value,
+            "reasoning_effort": ReasoningEffort.AUTO.value if pure_local else effective_effort.value,
+            "yolo_enable_llm_review": bool(config.yolo_enable_llm_review) if is_yolo_predict else False,
             "sam3_enable_llm_review": bool(config.sam3_enable_llm_review) if is_sam3_text else False,
             "box_refine_mode": effective_refine_mode.value,
             "items": [
@@ -4434,6 +4477,7 @@ def run_mllm_review(
                     "loose_flagged": r.loose_flagged_count,
                     "has_missing": r.has_missing,
                     "missing_note": r.missing_note,
+                    "skipped_mllm": r.skipped_mllm,
                     "error": r.error,
                     "elapsed_sec": round(r.elapsed_sec, 2) if r.elapsed_sec is not None else None,
                     "output_image": str(r.output_image_path) if r.output_image_path else "",

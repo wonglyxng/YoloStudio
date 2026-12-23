@@ -204,7 +204,7 @@ Notebook 支持三种配置模式（通过表单 `IMPORT_MODE` 切换）：
    - 打开本地 YoloStudio **「6. 验证、推理与导出」**，选择下载回来的 `best.pt`；
    - 工具会自动读取其训练尺寸、检测头能力与类别清单，可执行本地验证、可视化推理预览，并导出写入 `yolostudio.deploy.v1` 预处理元数据契约的 `ONNX` / `TensorRT (.engine)` / `TorchScript` 模型（命令行同样支持 `.venv\Scripts\python.exe cli.py export -w "..." -f onnx --nms end2end`）。
 2. **进入下一轮自动智能标注迭代**：
-   - 将该 `best.pt` 选入本地 YoloStudio **「3. 自动智能标注」** 的基准权重栏，即可对新抽帧图片执行低阈值预标 + LLM 质检与 SAM 像素级收框，持续扩充高质量训练集。
+   - 将该 `best.pt` 选入本地 YoloStudio **「3. 自动智能标注」** 的基准权重栏，即可对新抽帧图片执行纯本地基准模型预标 + 本地 SAM 像素级收框（也可按需勾选「启用 LLM 二次质检」洗框补漏），持续扩充高质量训练集。
 3. **回填云端实验超参到本地界面**：
    - 若你在云端调出了更优超参数，可直接复制 Notebook 第 4 步输出的 `"arguments": { ... }` 片段，在本地 YoloStudio 第 5 页点击 **「导入 JSON...」** 一键同步回桌面端。
 

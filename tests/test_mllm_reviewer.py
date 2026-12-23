@@ -671,6 +671,24 @@ def test_cli_review_default_output_and_source_mode_hints() -> None:
     parser = build_parser()
     args = parser.parse_args(["review", "-i", "data/raw_frames"])
     assert args.output == "data/smart_labeled"
+    assert args.yolo_conf == 0.25
+    assert args.yolo_llm_review is False
+
+    yolo_llm_args = parser.parse_args(
+        [
+            "review",
+            "-i",
+            "data/raw_frames",
+            "-w",
+            "best.pt",
+            "--yolo-llm-review",
+            "--yolo-conf",
+            "0.12",
+        ]
+    )
+    assert yolo_llm_args.source_mode == "yolo_predict"
+    assert yolo_llm_args.yolo_llm_review is True
+    assert yolo_llm_args.yolo_conf == 0.12
 
     zs_args = parser.parse_args(
         [
@@ -1008,8 +1026,8 @@ def test_sam3_text_pure_local_and_with_llm_review(tmp_path: Path, monkeypatch) -
 
     assert detector.seen_prompts[0] == (["人物", "安全帽"], ["person", "safety helmet"])
     assert res_local.classes == ["人物", "安全帽"]
-    assert res_local.auto_passed_count == 1
-    assert res_local.need_review_count == 3
+    assert res_local.auto_passed_count == 2
+    assert res_local.need_review_count == 2
     assert res_local.error_count == 1
     assert res_local.classes_txt_path is not None
     assert res_local.classes_txt_path.read_text(encoding="utf-8").splitlines() == ["人物", "安全帽"]
@@ -1025,10 +1043,14 @@ def test_sam3_text_pure_local_and_with_llm_review(tmp_path: Path, monkeypatch) -
     assert rec_low.triage_bucket == "need_review"
     assert "低置信度" in rec_low.missing_note
 
+    # 纯本地模式下 0 框图不归入 need_review，直接归入 auto_passed 且不写出未经确认的空 .json
     rec_empty = next(r for r in res_local.records if r.image_path.name == "03_empty.jpg")
-    assert rec_empty.triage_bucket == "need_review"
-    assert rec_empty.output_json_path is not None and rec_empty.output_json_path.is_file()
-    assert json.loads(rec_empty.output_json_path.read_text(encoding="utf-8"))["shapes"] == []
+    assert rec_empty.triage_bucket == "auto_passed"
+    assert rec_empty.has_missing is False
+    assert rec_empty.missing_note == ""
+    assert rec_empty.output_image_path is not None and rec_empty.output_image_path.is_file()
+    assert rec_empty.output_json_path is None
+    assert "0 框" in format_record_detail_summary(rec_empty)
 
     report_local = json.loads(res_local.report_path.read_text(encoding="utf-8"))
     assert report_local["source_mode"] == "sam3_text"
@@ -1089,6 +1111,210 @@ def test_sam3_text_pure_local_and_with_llm_review(tmp_path: Path, monkeypatch) -
     sam30.write_bytes(b"fake-sam30")
     assert resolve_sam3_weights(None, workspace_root=ws) == sam30.resolve()
     assert resolve_sam3_weights(tmp_path / "definitely_missing.pt", workspace_root=ws) is None
+
+
+def test_yolo_predict_pure_local_sam_refine_and_with_llm_review(tmp_path: Path, monkeypatch) -> None:
+    """验证 `YOLO_PREDICT` 默认纯本地预标（含 0 框直通 `auto_passed` 不写空 `.json` 与叠加本地 SAM 收框）及按需开启 LLM 二次质检。"""
+    import yolo_studio.core.mllm_reviewer as reviewer_mod
+    from yolo_studio.core.mllm_reviewer import BoxRefineMode, format_record_detail_summary
+
+    in_dir = tmp_path / "raw_yolo"
+    _write_img(in_dir / "01_high.jpg", (400, 200))
+    _write_img(in_dir / "02_low.jpg", (400, 200))
+    _write_img(in_dir / "03_empty.jpg", (400, 200))
+    fake_pt = tmp_path / "best.pt"
+    fake_pt.write_bytes(b"fake-yolo")
+
+    def _fake_discover_yolo(images, config, log_callback, cancel_event=None):
+        cands: dict[Path, list[CandidateBox]] = {}
+        for img in images:
+            if img.name == "01_high.jpg":
+                cands[img] = [
+                    CandidateBox(
+                        box_id=0,
+                        label="hero",
+                        x1=40.0,
+                        y1=20.0,
+                        x2=160.0,
+                        y2=180.0,
+                        confidence=0.93,
+                        original_label="hero",
+                    )
+                ]
+            elif img.name == "02_low.jpg":
+                cands[img] = [
+                    CandidateBox(
+                        box_id=0,
+                        label="monster",
+                        x1=180.0,
+                        y1=30.0,
+                        x2=320.0,
+                        y2=170.0,
+                        confidence=0.41,
+                        original_label="monster",
+                    )
+                ]
+            else:
+                cands[img] = []
+        return cands, ["hero", "monster"]
+
+    monkeypatch.setattr(reviewer_mod, "_discover_yolo_candidates", _fake_discover_yolo)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    # 1) 纯本地模式（默认关闭 LLM 二次质检）：无 Key 可直接运行，高分与 0 框归入 auto_passed，低分归入 need_review，
+    #    且 0 框图不写出未经确认的空 .json；同时自动忽略需要 LLM 的 MLLM_CROP 收框模式
+    out_local = tmp_path / "out_yolo_local"
+    res_local = run_mllm_review(
+        MllmReviewConfig(
+            images_dir=in_dir,
+            output_dir=out_local,
+            source_mode=ReviewSourceMode.YOLO_PREDICT,
+            weights_path=fake_pt,
+            allowed_classes=["stale_from_other_mode"],  # 纯本地模式优先采用 .pt 模型内置类别
+            yolo_enable_llm_review=False,
+            high_conf_skip=0.85,
+            box_refine_mode=BoxRefineMode.MLLM_CROP,
+            max_workers=1,
+        )
+    )
+    assert res_local.classes == ["hero", "monster"]
+    assert res_local.auto_passed_count == 2
+    assert res_local.llm_fixed_count == 0
+    assert res_local.need_review_count == 1
+    assert res_local.error_count == 0
+
+    rec_high = next(r for r in res_local.records if r.image_path.name == "01_high.jpg")
+    assert rec_high.triage_bucket == "auto_passed"
+    assert rec_high.skipped_mllm is True
+    assert rec_high.output_json_path is not None and rec_high.output_json_path.is_file()
+    assert "基准模型预标检出 1 个高置信度目标" in format_record_detail_summary(rec_high)
+
+    rec_low = next(r for r in res_local.records if r.image_path.name == "02_low.jpg")
+    assert rec_low.triage_bucket == "need_review"
+    assert rec_low.has_missing is False
+    assert "低置信度" in rec_low.missing_note
+    assert "复核提示：" in format_record_detail_summary(rec_low)
+
+    rec_empty = next(r for r in res_local.records if r.image_path.name == "03_empty.jpg")
+    assert rec_empty.triage_bucket == "auto_passed"
+    assert rec_empty.has_missing is False
+    assert rec_empty.missing_note == ""
+    assert rec_empty.output_image_path is not None and rec_empty.output_image_path.is_file()
+    assert rec_empty.output_json_path is None
+    assert "0 框" in format_record_detail_summary(rec_empty)
+
+    report_local = json.loads(res_local.report_path.read_text(encoding="utf-8"))
+    assert report_local["source_mode"] == "yolo_predict"
+    assert report_local["yolo_enable_llm_review"] is False
+    assert report_local["box_refine_mode"] == "off"
+
+    # 2) 纯本地基准模型 + 本地 SAM 像素级收紧：高分收框成功入 llm_fixed，超门禁保留原框入 need_review，0 框直通 auto_passed
+    in_sam = tmp_path / "raw_yolo_sam"
+    _write_img(in_sam / "01_high.jpg", (400, 200))
+    _write_img(in_sam / "02_suspect.jpg", (400, 200))
+    _write_img(in_sam / "03_empty.jpg", (400, 200))
+
+    def _fake_discover_yolo_sam(images, config, log_callback, cancel_event=None):
+        cands: dict[Path, list[CandidateBox]] = {}
+        for img in images:
+            if img.name == "01_high.jpg":
+                cands[img] = [
+                    CandidateBox(box_id=0, label="hero", x1=40.0, y1=20.0, x2=160.0, y2=180.0, confidence=0.92, original_label="hero")
+                ]
+            elif img.name == "02_suspect.jpg":
+                cands[img] = [
+                    CandidateBox(box_id=0, label="hero", x1=200.0, y1=20.0, x2=360.0, y2=180.0, confidence=0.95, original_label="hero")
+                ]
+            else:
+                cands[img] = []
+        return cands, ["hero"]
+
+    monkeypatch.setattr(reviewer_mod, "_discover_yolo_candidates", _fake_discover_yolo_sam)
+
+    class _FakeLocalSam:
+        def __init__(self) -> None:
+            self.call_count = 0
+
+        def refine_boxes(self, image_bgr, boxes):
+            self.call_count += 1
+            b = boxes[0]
+            if b.x1 < 100.0:
+                # 合理贴边收缩 -> accepted -> llm_fixed
+                return {b.box_id: (52.0, 32.0, 148.0, 168.0)}
+            # 异常缩成极小点 -> suspect -> 保留原框进 need_review
+            return {b.box_id: (260.0, 80.0, 268.0, 88.0)}
+
+    fake_sam = _FakeLocalSam()
+    out_sam = tmp_path / "out_yolo_sam"
+    res_sam = run_mllm_review(
+        MllmReviewConfig(
+            images_dir=in_sam,
+            output_dir=out_sam,
+            source_mode=ReviewSourceMode.YOLO_PREDICT,
+            weights_path=fake_pt,
+            yolo_enable_llm_review=False,
+            high_conf_skip=0.85,
+            box_refine_mode=BoxRefineMode.SAM_LOCAL,
+            sam_refine_all_kept=False,  # 纯本地模式下应自动对全部检出框收紧
+            max_workers=1,
+        ),
+        refiner_override=fake_sam,
+    )
+    assert fake_sam.call_count == 2  # 0 框图不触发 SAM
+    assert res_sam.auto_passed_count == 1
+    assert res_sam.llm_fixed_count == 1
+    assert res_sam.need_review_count == 1
+
+    rec_tight = next(r for r in res_sam.records if r.image_path.name == "01_high.jpg")
+    assert rec_tight.triage_bucket == "llm_fixed"
+    assert rec_tight.refined_count == 1
+    assert rec_tight.after_boxes[0].x1 == 52.0
+    assert rec_tight.after_boxes[0].original_xyxy == (40.0, 20.0, 160.0, 180.0)
+
+    rec_sus = next(r for r in res_sam.records if r.image_path.name == "02_suspect.jpg")
+    assert rec_sus.triage_bucket == "need_review"
+    assert rec_sus.loose_flagged_count == 1
+    assert rec_sus.after_boxes[0].x1 == 200.0  # 超门禁保留原框
+
+    rec_sam_empty = next(r for r in res_sam.records if r.image_path.name == "03_empty.jpg")
+    assert rec_sam_empty.triage_bucket == "auto_passed"
+    assert rec_sam_empty.output_json_path is None
+
+    # 3) 按需开启 LLM 二次质检（yolo_enable_llm_review=True）：调用 LLM 改类、补漏并确认 0 框负样本写空 .json
+    monkeypatch.setattr(reviewer_mod, "_discover_yolo_candidates", _fake_discover_yolo)
+    out_hybrid = tmp_path / "out_yolo_llm"
+    fake_llm = _FakeMllmClient(
+        [
+            MllmReviewResponse(box_reviews=[BoxDecision(box_id=0, action="keep", reason="ok")], has_missing=False),
+            MllmReviewResponse(
+                box_reviews=[BoxDecision(box_id=0, action="relabel", new_label="hero", reason="错类修正")],
+                has_missing=False,
+            ),
+            MllmReviewResponse(box_reviews=[], has_missing=False),
+        ]
+    )
+    res_hybrid = run_mllm_review(
+        MllmReviewConfig(
+            images_dir=in_dir,
+            output_dir=out_hybrid,
+            source_mode=ReviewSourceMode.YOLO_PREDICT,
+            weights_path=fake_pt,
+            yolo_enable_llm_review=True,
+            check_missing=True,
+            max_workers=1,
+        ),
+        client_override=fake_llm,
+    )
+    assert len(fake_llm.calls) == 3
+    assert res_hybrid.auto_passed_count == 2
+    assert res_hybrid.llm_fixed_count == 1
+    rec_h_empty = next(r for r in res_hybrid.records if r.image_path.name == "03_empty.jpg")
+    assert rec_h_empty.triage_bucket == "auto_passed"
+    assert rec_h_empty.output_json_path is not None and rec_h_empty.output_json_path.is_file()
+    assert json.loads(rec_h_empty.output_json_path.read_text(encoding="utf-8"))["shapes"] == []
+    report_hybrid = json.loads(res_hybrid.report_path.read_text(encoding="utf-8"))
+    assert report_hybrid["yolo_enable_llm_review"] is True
 
 
 def test_openai_client_downgrades_temperature_without_disabling_json_mode() -> None:

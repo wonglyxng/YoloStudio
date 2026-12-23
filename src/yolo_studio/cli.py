@@ -330,13 +330,14 @@ def _cmd_review(args: argparse.Namespace) -> int:
         box_refine_mode=BoxRefineMode(args.box_refine),
         sam_model_name=args.sam_model,
         sam_refine_all_kept=args.sam_refine_all,
+        yolo_enable_llm_review=args.yolo_llm_review,
         sam3_enable_llm_review=args.sam3_llm_review,
     )
     res = run_mllm_review(cfg, log_callback=print)
     refined_total = sum(r.refined_count for r in res.records)
     resume_suffix = f", 续传跳过={res.resumed_skipped_count}" if res.resumed_skipped_count > 0 else ""
     print(
-        f"LLM 智能标注完成: 总计={res.total_images}{resume_suffix}, 自动通过={res.auto_passed_count}, "
+        f"自动智能标注完成: 总计={res.total_images}{resume_suffix}, 自动通过={res.auto_passed_count}, "
         f"已删改/收框={res.llm_fixed_count}(收紧 {refined_total} 框), "
         f"待人工复核={res.need_review_count}, 出错={res.error_count}"
     )
@@ -486,7 +487,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="模型 .pt 路径（yolo_predict 传基准 best.pt；sam3_text 传本地 sam3.pt，留空自动识别 weights/sam3.pt）",
     )
     p_rv.add_argument("-a", "--annotations", default="", help="已有 .json 目录 (existing_json 模式)")
-    p_rv.add_argument("--yolo-conf", type=float, default=0.12)
+    p_rv.add_argument(
+        "--yolo-conf",
+        type=float,
+        default=0.25,
+        help="预标模型置信度阈值（纯本地模式默认 0.25；启用 LLM 二次质检时建议调低至 0.08~0.15）",
+    )
     p_rv.add_argument("--yolo-iou", type=float, default=0.60)
     p_rv.add_argument("--imgsz", type=int, default=640)
     p_rv.add_argument("--device", default="0")
@@ -504,6 +510,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--classes",
         default="",
         help="逗号分隔的目标类别名称（llm_zero_shot 与 sam3_text 模式必填；sam3_text 支持 类别名=英文提示词）",
+    )
+    p_rv.add_argument(
+        "--yolo-llm-review",
+        action="store_true",
+        help="仅 yolo_predict 模式生效：叠加 LLM 按业务规则执行二次质检、改类与补漏（默认不开启，纯本地免 API 费用）",
     )
     p_rv.add_argument(
         "--sam3-llm-review",

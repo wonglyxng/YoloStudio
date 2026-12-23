@@ -314,9 +314,11 @@ class MllmReviewTab(QWidget):
         self.yolo_conf_spin = QDoubleSpinBox()
         self.yolo_conf_spin.setRange(0.01, 0.95)
         self.yolo_conf_spin.setSingleStep(0.02)
-        self.yolo_conf_spin.setValue(0.12)
+        self.yolo_conf_spin.setValue(0.25)
         self.yolo_conf_spin.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.yolo_conf_spin.setToolTip("建议设低（0.08~0.15）以尽量召回潜在目标，再由 LLM 筛除误检与错类")
+        self.yolo_conf_spin.setToolTip(
+            "基准模型置信度阈值：纯本地模式建议 0.25~0.40；勾选「启用 LLM 二次质检」时可压低至 0.08~0.15 拉高召回"
+        )
         self.yolo_iou_spin = QDoubleSpinBox()
         self.yolo_iou_spin.setRange(0.10, 0.95)
         self.yolo_iou_spin.setSingleStep(0.05)
@@ -334,7 +336,7 @@ class MllmReviewTab(QWidget):
             checkbox_text="GPU 加速",
             compact_status=True,
         )
-        yolo_row.addWidget(QLabel("低阈值Conf:"))
+        yolo_row.addWidget(QLabel("Conf:"))
         yolo_row.addWidget(self.yolo_conf_spin)
         yolo_row.addSpacing(4)
         yolo_row.addWidget(QLabel("IoU:"))
@@ -346,10 +348,18 @@ class MllmReviewTab(QWidget):
         yolo_row.addWidget(self.yolo_device_ctrl, 1)
         s_form.addRow("预标推理参数:", self.yolo_params_widget)
 
+        self.yolo_llm_review_chk = QCheckBox("启用 LLM 二次质检（删误检 / 改类 / 补漏 / 审框）")
+        self.yolo_llm_review_chk.setChecked(False)
+        self.yolo_llm_review_chk.setToolTip(
+            "默认关闭（纯本地零 API 费用直接批量预标，可叠加「本地 SAM 像素级收紧」，按置信度分流且 0 框图自动通过）；"
+            "勾选后将基准模型候选框送交 LLM 按业务规则删误检、改类、补漏与审框"
+        )
+        s_form.addRow("LLM 质检:", self.yolo_llm_review_chk)
+
         self.sam3_llm_review_chk = QCheckBox("启用 LLM 二次质检（按业务规则删误检 / 改类 / 补漏）")
         self.sam3_llm_review_chk.setChecked(False)
         self.sam3_llm_review_chk.setToolTip(
-            "默认关闭（纯本地零 API 费用直接出贴边框并按置信度分流）；"
+            "默认关闭（纯本地零 API 费用直接出贴边框，按置信度分流且 0 框图自动通过）；"
             "勾选后将 SAM 3 检出框送交 LLM 按中文业务规则执行删误检、改类与漏标检查"
         )
         s_form.addRow("LLM 质检:", self.sam3_llm_review_chk)
@@ -747,6 +757,7 @@ class MllmReviewTab(QWidget):
         self.open_selected_btn.clicked.connect(self._on_open_selected_in_xal)
         self.refine_mode_combo.currentIndexChanged.connect(self._sync_strategy_states)
         self.sam_refine_all_chk.toggled.connect(self._sync_strategy_states)
+        self.yolo_llm_review_chk.toggled.connect(self._sync_strategy_states)
         self.sam3_llm_review_chk.toggled.connect(self._sync_strategy_states)
         self.check_missing_chk.toggled.connect(self._sync_strategy_states)
         self.crops_chk.toggled.connect(self._sync_strategy_states)
@@ -790,6 +801,7 @@ class MllmReviewTab(QWidget):
             self.resume_chk,
             self.recursive_chk,
             self.sam_refine_all_chk,
+            self.yolo_llm_review_chk,
             self.sam3_llm_review_chk,
         ):
             chk.toggled.connect(self._mark_settings_dirty)
@@ -923,16 +935,17 @@ class MllmReviewTab(QWidget):
             self.weights_picker.line_edit.setPlaceholderText(
                 "选择基准模型 best.pt 权重（可先在标注工作台标少量样本训练得出）"
             )
-            self.yolo_conf_spin.setToolTip("建议设低（0.08~0.15）以尽量召回潜在目标，再由 LLM 筛除误检与错类")
 
         self.yolo_conf_spin.setEnabled(uses_primary_pt)
         self.yolo_iou_spin.setEnabled(uses_primary_pt)
         self.yolo_imgsz_spin.setEnabled(uses_primary_pt)
+        self.yolo_llm_review_chk.setEnabled(is_yolo)
         self.sam3_llm_review_chk.setEnabled(is_sam3)
         self.ann_picker.setEnabled(is_existing_json)
 
         self._src_form.setRowVisible(self.weights_picker, uses_primary_pt)
         self._src_form.setRowVisible(self.yolo_params_widget, uses_primary_pt)
+        self._src_form.setRowVisible(self.yolo_llm_review_chk, is_yolo)
         self._src_form.setRowVisible(self.sam3_llm_review_chk, is_sam3)
         self._src_form.setRowVisible(self.ann_picker, is_existing_json)
         self._sync_strategy_states()
@@ -978,6 +991,13 @@ class MllmReviewTab(QWidget):
     def _refresh_api_key_status(self, *_args: object) -> None:
         """根据当前工作模式与全局 `AppSettingsStore` 刷新 AI 模型摘要及凭据就绪提示。"""
         source_mode: ReviewSourceMode = self.source_mode_combo.currentData() or ReviewSourceMode.YOLO_PREDICT
+        if source_mode == ReviewSourceMode.YOLO_PREDICT and not self.yolo_llm_review_chk.isChecked():
+            self.llm_summary_label.setText("纯本地基准模型模式（不调用 LLM）")
+            self.api_key_status_label.setStyleSheet("color: #0969da; font-size: 12px;")
+            self.api_key_status_label.setText(
+                "当前为纯本地基准模型预标模式，无需配置 LLM 与 API Key（勾选「启用 LLM 二次质检」后激活）"
+            )
+            return
         if source_mode == ReviewSourceMode.SAM3_TEXT and not self.sam3_llm_review_chk.isChecked():
             self.llm_summary_label.setText("纯本地 SAM 3 模式（不调用 LLM）")
             self.api_key_status_label.setStyleSheet("color: #0969da; font-size: 12px;")
@@ -995,16 +1015,31 @@ class MllmReviewTab(QWidget):
     def _sync_strategy_states(self, *_args: object) -> None:
         """同步来源模式、边框修正模式、漏标开关、局部裁剪、高置信度阈值与分流目录按钮之间的防呆联动状态。"""
         source_mode: ReviewSourceMode = self.source_mode_combo.currentData() or ReviewSourceMode.YOLO_PREDICT
+        is_yolo = source_mode == ReviewSourceMode.YOLO_PREDICT
         is_zero_shot = source_mode == ReviewSourceMode.LLM_ZERO_SHOT
         is_sam3 = source_mode == ReviewSourceMode.SAM3_TEXT
+        yolo_pure_local = is_yolo and not self.yolo_llm_review_chk.isChecked()
         sam3_pure_local = is_sam3 and not self.sam3_llm_review_chk.isChecked()
+        pure_local = yolo_pure_local or sam3_pure_local
 
-        # 纯本地 SAM 3 无需配置 LLM，禁用分组 2 并在状态栏提示；开启 LLM 质检或其他模式时启用
-        self.llm_group.setEnabled(not sam3_pure_local)
-        self.start_btn.setText("开始 SAM 3 自动标注" if sam3_pure_local else "开始 LLM 智能标注")
+        if is_yolo:
+            self.yolo_conf_spin.setToolTip(
+                "基准模型置信度阈值：纯本地模式建议 0.25~0.40；勾选「启用 LLM 二次质检」时可压低至 0.08~0.15 拉高召回"
+                if yolo_pure_local
+                else "启用 LLM 二次质检时建议设低（0.08~0.15）尽量召回潜在目标，再由 LLM 筛除误检与错类"
+            )
+
+        # 纯本地模式无需配置 LLM，禁用分组 2 并在状态栏提示；开启 LLM 质检或其他模式时启用
+        self.llm_group.setEnabled(not pure_local)
+        if yolo_pure_local:
+            self.start_btn.setText("开始基准模型预标")
+        elif sam3_pure_local:
+            self.start_btn.setText("开始 SAM 3 自动标注")
+        else:
+            self.start_btn.setText("开始 LLM 智能标注")
         self._refresh_api_key_status()
 
-        # 零样本模式下无上游候选框，边框紧贴修正仅支持「关闭」与「本地 SAM 像素级收紧」；
+        # 零样本与纯本地基准模型模式下无 LLM 审框评估，边框紧贴修正仅支持「关闭」与「本地 SAM 像素级收紧」；
         # 纯本地 SAM 3 模式本身已输出掩码贴边框，统一禁用二次收框并回落为 OFF
         refine_model = self.refine_mode_combo.model()
         if isinstance(refine_model, QStandardItemModel):
@@ -1014,7 +1049,7 @@ class MllmReviewTab(QWidget):
                 if item is not None:
                     if sam3_pure_local:
                         supported = mode_data == BoxRefineMode.OFF
-                    elif is_zero_shot:
+                    elif is_zero_shot or yolo_pure_local:
                         supported = mode_data in {BoxRefineMode.OFF, BoxRefineMode.SAM_LOCAL}
                     else:
                         supported = True
@@ -1022,7 +1057,7 @@ class MllmReviewTab(QWidget):
 
         refine_mode: BoxRefineMode = self.refine_mode_combo.currentData() or BoxRefineMode.OFF
         force_off = (sam3_pure_local and refine_mode != BoxRefineMode.OFF) or (
-            is_zero_shot and refine_mode not in {BoxRefineMode.OFF, BoxRefineMode.SAM_LOCAL}
+            (is_zero_shot or yolo_pure_local) and refine_mode not in {BoxRefineMode.OFF, BoxRefineMode.SAM_LOCAL}
         )
         if force_off:
             off_idx = self.refine_mode_combo.findData(BoxRefineMode.OFF)
@@ -1041,25 +1076,42 @@ class MllmReviewTab(QWidget):
         is_sam = refine_mode == BoxRefineMode.SAM_LOCAL
         is_mllm_crop = refine_mode == BoxRefineMode.MLLM_CROP
 
+        self.classes_edit.setEnabled(not yolo_pure_local)
+        self.import_classes_btn.setEnabled(not yolo_pure_local)
         if is_sam3:
             self.classes_edit.setPlaceholderText(
                 "必填！逗号分隔，支持 类别名=英文提示词，如 头盔=safety helmet, person"
             )
+            self.classes_edit.setToolTip("")
         elif is_zero_shot:
             self.classes_edit.setPlaceholderText(
                 "必填！英文逗号分隔，如 person, helmet（可点右侧导入 classes.txt）"
+            )
+            self.classes_edit.setToolTip("")
+        elif yolo_pure_local:
+            self.classes_edit.setPlaceholderText(
+                "纯本地基准模型自动采用 .pt 内置类别（勾选「启用 LLM 二次质检」后可自定义）"
+            )
+            self.classes_edit.setToolTip(
+                "纯本地基准模型模式自动读取 .pt 权重内置类别；勾选「启用 LLM 二次质检」后可自定义目标类别清单"
             )
         else:
             self.classes_edit.setPlaceholderText(
                 "英文逗号分隔，如 person, helmet（留空自动从模型或 .json 提取）"
             )
+            self.classes_edit.setToolTip("")
 
-        self.guideline_edit.setEnabled(not sam3_pure_local)
-        self.guideline_edit.setToolTip(
-            "纯本地 SAM 3 模式不使用自然语言判定规则；勾选「启用 LLM 二次质检」后生效"
-            if sam3_pure_local
-            else "可选业务标注口径，辅助 LLM 降低误判"
-        )
+        self.guideline_edit.setEnabled(not pure_local)
+        if yolo_pure_local:
+            self.guideline_edit.setToolTip(
+                "纯本地基准模型模式不使用自然语言判定规则；勾选「启用 LLM 二次质检」后生效"
+            )
+        elif sam3_pure_local:
+            self.guideline_edit.setToolTip(
+                "纯本地 SAM 3 模式不使用自然语言判定规则；勾选「启用 LLM 二次质检」后生效"
+            )
+        else:
+            self.guideline_edit.setToolTip("可选业务标注口径，辅助 LLM 降低误判")
 
         self._pol_form.setRowVisible(self.sam_row_widget, is_sam)
         self._sync_local_device_ctrl()
@@ -1069,7 +1121,7 @@ class MllmReviewTab(QWidget):
             self.refine_hint_label.setText(
                 "SAM 3 自身直接输出像素级掩码贴边框，无需二次收框；勾选「启用 LLM 二次质检」后可按需调整。"
             )
-        elif is_zero_shot and is_sam:
+        elif (is_zero_shot or yolo_pure_local) and is_sam:
             prev_restore = self._restoring_state
             self._restoring_state = True
             try:
@@ -1077,10 +1129,20 @@ class MllmReviewTab(QWidget):
             finally:
                 self._restoring_state = prev_restore
             self.sam_refine_all_chk.setEnabled(False)
-            self.sam_refine_all_chk.setToolTip("零样本模式下启用本地 SAM 将自动对全部 LLM 检出框执行像素级收紧")
-            self.refine_hint_label.setText(
-                "零样本 + 本地 SAM 联动：LLM 输出语义粗框后，本地 SAM 自动对全部检出框做像素级贴边收紧（零额外 API 费），超门禁回退原框。"
-            )
+            if yolo_pure_local:
+                self.sam_refine_all_chk.setToolTip(
+                    "纯本地基准模型模式下启用本地 SAM 将自动对全部检出框执行像素级收紧"
+                )
+                self.refine_hint_label.setText(
+                    "纯本地基准模型 + 本地 SAM 联动：基准模型出框后，本地 SAM 自动对全部检出框做像素级贴边收紧（零 API 费），超门禁回退原框转待复核。"
+                )
+            else:
+                self.sam_refine_all_chk.setToolTip(
+                    "零样本模式下启用本地 SAM 将自动对全部 LLM 检出框执行像素级收紧"
+                )
+                self.refine_hint_label.setText(
+                    "零样本 + 本地 SAM 联动：LLM 输出语义粗框后，本地 SAM 自动对全部检出框做像素级贴边收紧（零额外 API 费），超门禁回退原框。"
+                )
         else:
             self.sam_refine_all_chk.setEnabled(True)
             self.sam_refine_all_chk.setToolTip(
@@ -1090,6 +1152,10 @@ class MllmReviewTab(QWidget):
                 self.refine_hint_label.setText(
                     "已开启全量收紧：本地 SAM 对所有保留/改类框统一贴边收框（零额外 API 费），超门禁自动回退原框转待复核。"
                 )
+            elif yolo_pure_local:
+                self.refine_hint_label.setText(
+                    "纯本地基准模型直接采用预测边界框坐标；若框偏松，可切换「本地 SAM 像素级收紧」（同样零 API 费）。"
+                )
             elif is_zero_shot:
                 self.refine_hint_label.setText(
                     "零样本模式直接采用 LLM 输出的边界框坐标；如需更高贴边精度，推荐切换为「本地 SAM 像素级收紧」。"
@@ -1097,12 +1163,13 @@ class MllmReviewTab(QWidget):
             else:
                 self.refine_hint_label.setText(BOX_REFINE_MODE_HINTS.get(refine_mode, ""))
 
-        if is_zero_shot or sam3_pure_local:
-            disabled_tip = (
-                "纯本地 SAM 3 模式不调用 LLM，勾选「启用 LLM 二次质检」后生效"
-                if sam3_pure_local
-                else "零样本模式由 LLM 直接全图定位并输出目标框，此项仅在预标/已有标注质检模式下生效"
-            )
+        if is_zero_shot or pure_local:
+            if yolo_pure_local:
+                disabled_tip = "纯本地基准模型模式不调用 LLM，勾选「启用 LLM 二次质检」后生效"
+            elif sam3_pure_local:
+                disabled_tip = "纯本地 SAM 3 模式不调用 LLM，勾选「启用 LLM 二次质检」后生效"
+            else:
+                disabled_tip = "零样本模式由 LLM 直接全图定位并输出目标框，此项仅在预标/已有标注质检模式下生效"
             self.check_missing_chk.setEnabled(False)
             self.check_missing_chk.setToolTip(disabled_tip)
             self.add_missing_chk.setEnabled(False)
@@ -1141,12 +1208,17 @@ class MllmReviewTab(QWidget):
                 "当前未按结果分建子目录，将在「2. 标注工作台」中直接打开标注输出根目录"
             )
 
-        if sam3_pure_local:
+        if pure_local:
             self.high_conf_label.setText("自动通过 ≥")
             self.high_conf_spin.setEnabled(True)
-            self.high_conf_spin.setToolTip(
-                "纯本地 SAM 3 模式：有检出目标且整张图所有框置信度均 ≥ 此值时归入 auto_passed，存在低分框或 0 框则转入 need_review 复核"
-            )
+            if yolo_pure_local:
+                self.high_conf_spin.setToolTip(
+                    "纯本地基准模型模式：检出框置信度均 ≥ 此值时自动通过（0 框图同样直接归入 auto_passed 且不写空 .json），存在低分框或收框超门禁则转入 need_review 复核"
+                )
+            else:
+                self.high_conf_spin.setToolTip(
+                    "纯本地 SAM 3 模式：检出框置信度均 ≥ 此值时自动通过（0 框图同样直接归入 auto_passed 且不写空 .json），存在低分框则转入 need_review 复核"
+                )
             return
 
         if is_zero_shot:
@@ -1267,6 +1339,7 @@ class MllmReviewTab(QWidget):
             box_refine_mode=refine_mode,
             sam_model_name=self._resolve_sam_model_name(),
             sam_refine_all_kept=self.sam_refine_all_chk.isChecked(),
+            yolo_enable_llm_review=self.yolo_llm_review_chk.isChecked(),
             sam3_enable_llm_review=self.sam3_llm_review_chk.isChecked(),
         )
 
@@ -1328,6 +1401,7 @@ class MllmReviewTab(QWidget):
             "box_refine_mode": refine_mode.value,
             "sam_model_name": self._resolve_sam_model_name(),
             "sam_refine_all": self.sam_refine_all_chk.isChecked(),
+            "yolo_enable_llm_review": self.yolo_llm_review_chk.isChecked(),
             "sam3_enable_llm_review": self.sam3_llm_review_chk.isChecked(),
         }
         settings.setValue(_REVIEW_SETTINGS_KEY, json.dumps(state, ensure_ascii=False))
@@ -1396,6 +1470,8 @@ class MllmReviewTab(QWidget):
 
             if "sam_refine_all" in state:
                 self.sam_refine_all_chk.setChecked(bool(state["sam_refine_all"]))
+            if "yolo_enable_llm_review" in state:
+                self.yolo_llm_review_chk.setChecked(bool(state["yolo_enable_llm_review"]))
             if "sam3_enable_llm_review" in state:
                 self.sam3_llm_review_chk.setChecked(bool(state["sam3_enable_llm_review"]))
         except Exception:
@@ -1421,8 +1497,11 @@ class MllmReviewTab(QWidget):
             return
 
         cfg = self._build_current_config()
+        is_yolo = cfg.source_mode == ReviewSourceMode.YOLO_PREDICT
         is_sam3 = cfg.source_mode == ReviewSourceMode.SAM3_TEXT
-        needs_llm = (not is_sam3) or cfg.sam3_enable_llm_review
+        yolo_pure_local = is_yolo and not cfg.yolo_enable_llm_review
+        sam3_pure_local = is_sam3 and not cfg.sam3_enable_llm_review
+        needs_llm = not (yolo_pure_local or sam3_pure_local)
         uses_local_gpu_model = (
             cfg.source_mode in {ReviewSourceMode.YOLO_PREDICT, ReviewSourceMode.SAM3_TEXT}
             or cfg.box_refine_mode == BoxRefineMode.SAM_LOCAL
@@ -1474,6 +1553,12 @@ class MllmReviewTab(QWidget):
         if uses_local_gpu_model and self.gpu_guard is not None:
             if is_sam3:
                 task_label = "SAM 3 文本自动标注 + LLM 质检" if cfg.sam3_enable_llm_review else "SAM 3 文本自动标注"
+            elif yolo_pure_local:
+                task_label = (
+                    "基准模型本地预标 / SAM 收框"
+                    if cfg.box_refine_mode == BoxRefineMode.SAM_LOCAL
+                    else "基准模型本地预标"
+                )
             elif cfg.source_mode == ReviewSourceMode.LLM_ZERO_SHOT:
                 task_label = "LLM 零样本标注 / SAM 收框"
             elif cfg.source_mode == ReviewSourceMode.EXISTING_JSON:
@@ -1509,6 +1594,12 @@ class MllmReviewTab(QWidget):
                 "正在运行 SAM 3 文本预标与 LLM 二次质检..."
                 if cfg.sam3_enable_llm_review
                 else "正在运行本地 SAM 3 文本自动标注..."
+            )
+        elif yolo_pure_local:
+            self.summary_label.setText(
+                "正在运行本地基准模型预标与 SAM 收框..."
+                if cfg.box_refine_mode == BoxRefineMode.SAM_LOCAL
+                else "正在运行本地基准模型预标..."
             )
         elif cfg.source_mode == ReviewSourceMode.LLM_ZERO_SHOT:
             self.summary_label.setText(

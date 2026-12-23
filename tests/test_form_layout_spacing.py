@@ -242,7 +242,7 @@ def test_all_config_tabs_form_and_inline_label_spacing(qt_app: QApplication, tmp
 
         win.tabs.setCurrentIndex(2)
         qt_app.processEvents()
-        assert 2 <= _find_inline_pair_gap(win.review_tab, "低阈值Conf:", win.review_tab.yolo_conf_spin) <= 12
+        assert 2 <= _find_inline_pair_gap(win.review_tab, "Conf:", win.review_tab.yolo_conf_spin) <= 12
         assert 2 <= _find_inline_pair_gap(win.review_tab, "IoU:", win.review_tab.yolo_iou_spin) <= 12
         assert 2 <= _find_inline_pair_gap(win.review_tab, "ImgSz:", win.review_tab.yolo_imgsz_spin) <= 12
 
