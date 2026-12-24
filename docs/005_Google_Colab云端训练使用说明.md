@@ -27,20 +27,35 @@ flowchart LR
 
 ### 2.1 在本地生成并打包 YOLO26 数据集
 
-先在本地 YoloStudio 的 **「4. 数据集准备」** 标签页（详见 [002_YOLO26训练使用说明.md](002_YOLO26训练使用说明.md)）生成标准目录：
+本项目已在**桌面界面**与**命令行控制台**内置同步打包 Google Colab 压缩包能力（自动启用 **Zip64** 突破 2GB/4GB 体积限制、采用 `ZIP_STORED` 仅归档不二次压缩大幅提速、统一 POSIX `/` 路径并自动跳过 `*.cache` 与目录内无关杂文件）：
+
+- **方式 1：桌面 GUI 一键同步打包（推荐）**
+  在 YoloStudio **「4. 数据集准备」** 的「2. 划分与输出 → 附加选项」中勾选 **「同时打包 Google Colab 训练压缩包 (.zip)」**，再点击 **「生成 YOLO26 数据集 (data.yaml)」**，工具会在数据集目录同级自动产出 `<目录名>.zip`（默认 `datasets/custom_yolo26.zip`）。
+- **方式 2：命令行控制台一键生成并打包**
+  在仓库根目录执行 `cli.py dataset` 时追加 `--colab-zip`（可用 `--colab-zip-path` 自定义输出路径，显式传入 `--colab-zip-path` 时也会自动开启打包）：
+  ```powershell
+  # 生成标准数据集的同时在同级输出 datasets\custom_yolo26.zip
+  .venv\Scripts\python.exe cli.py dataset -i "data\raw_frames" -o "datasets\custom_yolo26" -r --train-ratio 0.8 --val-ratio 0.2 --colab-zip
+
+  # 如需自定义压缩包输出路径（不得位于输出数据集目录内部）
+  .venv\Scripts\python.exe cli.py dataset -i "data\raw_frames" -o "datasets\custom_yolo26" -r --colab-zip-path "datasets\my_colab_bundle.zip"
+  ```
+- **方式 3：仅对已有数据集目录单独补打压缩包（无需重新划分）**
+  如果 `datasets/custom_yolo26/` 已经生成好、只想直接打包：
+  ```powershell
+  .venv\Scripts\python.exe -c "from pathlib import Path; from yolo_studio.core.dataset_converter import pack_colab_dataset_zip; p, n = pack_colab_dataset_zip(Path('datasets/custom_yolo26')); print(f'打包完成: {p} ({n/1024/1024:.1f} MB)')"
+  ```
+
+生成的标准目录与归档结构如下：
 
 ```text
-datasets/custom_yolo26/
-├── images/{train,val,test}/
-├── labels/{train,val,test}/
-├── classes.txt
-└── data.yaml
-```
-
-然后使用项目自带 Python 环境将其打包为单个 `.zip` 文件（自动启用 **Zip64** 突破 2GB/4GB 体积限制、自动排除 Windows 路径残留的 `*.cache`，并采用 `ZIP_STORED` 仅归档不二次压缩——图片本身已压缩，打包与云端解压速度均可提升数倍）：
-
-```powershell
-.venv\Scripts\python.exe -c "import pathlib, zipfile; src=pathlib.Path('datasets/custom_yolo26'); out=pathlib.Path('datasets/custom_yolo26.zip'); zf=zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_STORED, allowZip64=True); [zf.write(p, (pathlib.Path(src.name)/p.relative_to(src)).as_posix()) for p in src.rglob('*') if p.is_file() and p.suffix.lower() != '.cache']; zf.close(); print('打包完成:', out, f'{out.stat().st_size/1024/1024:.1f} MB')"
+datasets/
+├── custom_yolo26/
+│   ├── images/{train,val,test}/
+│   ├── labels/{train,val,test}/
+│   ├── classes.txt
+│   └── data.yaml
+└── custom_yolo26.zip              # 可直接上传至 Google Drive
 ```
 
 > [!WARNING]

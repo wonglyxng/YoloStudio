@@ -20,6 +20,7 @@ import json
 import os
 import random
 import shutil
+import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 from enum import Enum
@@ -111,6 +112,10 @@ class DatasetBuildConfig:
         `recursive`：是否递归扫描 `images_dir` 子目录（适配 LLM 智能标注分流后的多子目录）。
         `exclude_subdirs`：仅在 `recursive=True` 时生效，相对 `images_dir` 路径中任一层目录名
             命中该集合的图片会被排除（例如排除尚未人工复核的 `need_review`）。
+        `pack_colab_zip`：为 `True` 时，在数据集生成完成后额外将其打包为适配 Google Colab 训练的
+            Zip64 归档（`ZIP_STORED` 仅归档不二次压缩、统一 POSIX 路径并跳过 `*.cache`）。
+        `colab_zip_path`：自定义 Colab 压缩包输出路径；仅在 `pack_colab_zip=True` 时生效，
+            留空时默认写出至 `output_dir.parent / f"{output_dir.name}.zip"`。不得位于 `output_dir` 内部。
     """
 
     images_dir: Path
@@ -126,6 +131,8 @@ class DatasetBuildConfig:
     copy_images: bool = True
     recursive: bool = False
     exclude_subdirs: tuple[str, ...] = ()
+    pack_colab_zip: bool = False
+    colab_zip_path: Path | None = None
 
 
 @dataclass
@@ -137,6 +144,8 @@ class DatasetBuildResult:
         `split_class_counts`：实际写入各划分的标注框数，键为 `train` / `val` / `test`，
             值为“类别名称 → 框数”；三个划分键始终存在，某类别在该划分中没有框时不出现在内层字典中。
             用于检查验证集是否缺失某些类别。
+        `colab_zip_path` / `colab_zip_size_bytes`：启用 `pack_colab_zip=True` 时生成的 Colab 压缩包路径
+            与字节大小；未启用时分别为 `None` 与 `0`。
     """
 
     output_dir: Path
@@ -150,6 +159,8 @@ class DatasetBuildResult:
     class_counts: dict[str, int]
     warnings: list[str] = field(default_factory=list)
     split_class_counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    colab_zip_path: Path | None = None
+    colab_zip_size_bytes: int = 0
 
 
 def find_images(
@@ -705,6 +716,83 @@ def existing_split_dirs(output_dir: Path) -> list[Path]:
     return found
 
 
+def default_colab_zip_path(output_dir: Path) -> Path:
+    """返回数据集输出目录对应的默认 Colab 压缩包路径（位于同级父目录，名为 `<目录名>.zip`）。"""
+    resolved = output_dir.resolve()
+    name = resolved.name or "yolo_dataset"
+    return resolved.parent / f"{name}.zip"
+
+
+def _resolve_colab_zip_target(output_dir: Path, zip_path: Path | None) -> Path:
+    """解析并校验 Colab 压缩包目标路径，禁止写入数据集目录内部或覆盖已有目录。"""
+    out_resolved = output_dir.resolve()
+    target = zip_path.resolve() if zip_path is not None else default_colab_zip_path(out_resolved)
+    if _is_within(target, out_resolved):
+        raise ValueError(
+            f"Colab 压缩包输出路径不能位于数据集目录内部（避免递归打包自身）: {target}"
+        )
+    if target.is_dir():
+        raise ValueError(f"Colab 压缩包输出路径不能指向已有目录，请指定 .zip 文件路径: {target}")
+    return target
+
+
+def pack_colab_dataset_zip(dataset_dir: Path, zip_path: Path | None = None) -> tuple[Path, int]:
+    """将标准 YOLO26 数据集目录打包为适配 Google Colab 训练的 Zip64 归档。
+
+    打包范围与格式：
+        仅收录 `data.yaml`、`classes.txt`（若存在）及 `images/{train,val,test}`、
+        `labels/{train,val,test}` 中的普通文件，自动跳过 `*.cache` 与目录内无关文件。
+        归档使用 `ZIP_STORED`（不二次压缩已压缩图片，大幅提升打包与云端解压速度）并开启 `allowZip64=True`，
+        内部路径统一带顶层 `<dataset_dir.name>/` 前缀及 POSIX `/` 分隔符，与
+        `notebooks/colab_yolo26_train.ipynb` 的自动定位规则直接匹配。
+
+    原子性与失败后行为：
+        先写入同目录临时 `.tmp` 文件，全部写入并关闭成功后再原子替换目标 `.zip`；
+        途中失败时删除临时文件且不破坏已有旧压缩包。返回 `(zip_path, size_bytes)`。
+    """
+    ds_root = dataset_dir.resolve()
+    if not ds_root.is_dir():
+        raise FileNotFoundError(f"数据集目录不存在，无法打包 Colab 压缩包: {ds_root}")
+    if not (ds_root / "data.yaml").is_file():
+        raise FileNotFoundError(f"数据集目录缺少 data.yaml，无法打包 Colab 压缩包: {ds_root}")
+
+    target_zip = _resolve_colab_zip_target(ds_root, zip_path)
+    target_zip.parent.mkdir(parents=True, exist_ok=True)
+
+    root_prefix = ds_root.name or "yolo_dataset"
+    files_to_pack: list[Path] = []
+    for meta_name in ("data.yaml", "classes.txt"):
+        meta_path = ds_root / meta_name
+        if meta_path.is_file():
+            files_to_pack.append(meta_path)
+    for kind in ("images", "labels"):
+        for split in SPLIT_NAMES:
+            split_dir = ds_root / kind / split
+            if not split_dir.is_dir():
+                continue
+            for item in sorted(split_dir.rglob("*")):
+                if item.is_file() and item.suffix.lower() != ".cache":
+                    files_to_pack.append(item)
+
+    tmp_zip = target_zip.with_name(f"{target_zip.name}.tmp")
+    try:
+        with zipfile.ZipFile(
+            tmp_zip,
+            mode="w",
+            compression=zipfile.ZIP_STORED,
+            allowZip64=True,
+        ) as zf:
+            for file_path in files_to_pack:
+                arcname = (Path(root_prefix) / file_path.relative_to(ds_root)).as_posix()
+                zf.write(file_path, arcname=arcname)
+        os.replace(tmp_zip, target_zip)
+    except Exception:
+        tmp_zip.unlink(missing_ok=True)
+        raise
+
+    return target_zip, target_zip.stat().st_size
+
+
 def build_yolo_dataset(config: DatasetBuildConfig) -> DatasetBuildResult:
     """转换标注、按比例划分为 train/val/test，并写出 Ultralytics `data.yaml`。
 
@@ -719,10 +807,14 @@ def build_yolo_dataset(config: DatasetBuildConfig) -> DatasetBuildResult:
         写入前会**删除**上述六个划分子目录及 `labels/*.cache`，保证重复构建时不残留旧划分文件
         （否则同一图片可能同时出现在 train 与 val 中造成评估泄漏）；`output_dir` 中的其他文件不受影响。
         当 `config.copy_images=False` 时会移动源图片文件并在目标已存在时先覆盖删除。
+        当 `config.pack_colab_zip=True` 时，在 `data.yaml` 写出后会继续调用
+        `pack_colab_dataset_zip` 生成适配 Colab 训练的 `.zip` 归档（默认输出至
+        `output_dir.parent / f"{output_dir.name}.zip"`，可通过 `config.colab_zip_path` 自定义）。
 
     安全约束：
-        若任一源图片位于将被清理的划分子目录内，或递归扫描时 `output_dir` 位于 `images_dir` 内部，
-        抛出 `ValueError` 且不删除任何文件。
+        若任一源图片位于将被清理的划分子目录内、递归扫描时 `output_dir` 位于 `images_dir` 内部，
+        或启用 `pack_colab_zip` 时目标 `.zip` 位于 `output_dir` 内部/指向已有目录，
+        均在清理旧文件前抛出 `ValueError` 且不删除任何文件。
     """
     summary = scan_dataset(config)
     if not summary.classes:
@@ -744,6 +836,9 @@ def build_yolo_dataset(config: DatasetBuildConfig) -> DatasetBuildResult:
     out_dir = config.output_dir.resolve()
     split_dirs = [out_dir / kind / split for kind in ("images", "labels") for split in SPLIT_NAMES]
     _validate_output_location(config, out_dir, split_dirs, summary.samples)
+    colab_zip_target = (
+        _resolve_colab_zip_target(out_dir, config.colab_zip_path) if config.pack_colab_zip else None
+    )
     _clear_previous_splits(out_dir, split_dirs)
 
     split_class_counts: dict[str, dict[str, int]] = {}
@@ -795,6 +890,11 @@ def build_yolo_dataset(config: DatasetBuildConfig) -> DatasetBuildResult:
         encoding="utf-8",
     )
 
+    colab_zip_out: Path | None = None
+    colab_zip_bytes = 0
+    if colab_zip_target is not None:
+        colab_zip_out, colab_zip_bytes = pack_colab_dataset_zip(out_dir, colab_zip_target)
+
     return DatasetBuildResult(
         output_dir=out_dir,
         data_yaml_path=data_yaml_path,
@@ -807,4 +907,6 @@ def build_yolo_dataset(config: DatasetBuildConfig) -> DatasetBuildResult:
         class_counts=summary.class_counts,
         warnings=summary.warnings,
         split_class_counts=split_class_counts,
+        colab_zip_path=colab_zip_out,
+        colab_zip_size_bytes=colab_zip_bytes,
     )

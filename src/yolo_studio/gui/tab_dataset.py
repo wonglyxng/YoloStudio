@@ -50,6 +50,7 @@ from yolo_studio.core.dataset_converter import (
     DatasetBuildResult,
     DatasetScanSummary,
     ImageCountPreview,
+    default_colab_zip_path,
     existing_split_dirs,
     preview_image_counts,
 )
@@ -205,6 +206,7 @@ class DatasetTab(QWidget):
         self._update_ratio_hint()
         self._update_format_hint()
         self._update_exclude_option()
+        self._update_colab_zip_hint()
         self._refresh_scope_counts()
 
     def _build_source_group(self) -> QGroupBox:
@@ -341,7 +343,22 @@ class DatasetTab(QWidget):
         self.include_empty_chk.setToolTip(
             "仅影响完全没有 .json/.txt 的图片；已保存但无目标的标注文件视为人工确认的负样本，始终纳入"
         )
-        form.addRow("附加选项:", self.include_empty_chk)
+        self.pack_colab_zip_chk = QCheckBox("同时打包 Google Colab 训练压缩包 (.zip)")
+        self.pack_colab_zip_chk.setToolTip(
+            "生成数据集后在同级目录同步输出 Zip64 无损归档（自动跳过 *.cache），"
+            "可直接上传至 Google Drive 的 YoloStudio/datasets/ 目录供 Colab 云端训练"
+        )
+        self.colab_zip_hint = QLabel()
+        self.colab_zip_hint.setWordWrap(True)
+        self.colab_zip_hint.setStyleSheet(f"color: {_STATUS_COLORS['info']};")
+        self.colab_zip_hint.setVisible(False)
+
+        options_box = QVBoxLayout()
+        options_box.setSpacing(3)
+        options_box.addWidget(self.include_empty_chk)
+        options_box.addWidget(self.pack_colab_zip_chk)
+        options_box.addWidget(self.colab_zip_hint)
+        form.addRow("附加选项:", options_box)
         return group
 
     @staticmethod
@@ -401,8 +418,15 @@ class DatasetTab(QWidget):
             spin.valueChanged.connect(self._on_params_changed)
         for spin in (self.train_spin, self.val_spin, self.test_spin):
             spin.valueChanged.connect(self._update_ratio_hint)
-        for chk in (self.include_empty_chk, self.recursive_chk, self.exclude_need_review_chk):
+        for chk in (
+            self.include_empty_chk,
+            self.pack_colab_zip_chk,
+            self.recursive_chk,
+            self.exclude_need_review_chk,
+        ):
             chk.toggled.connect(self._on_params_changed)
+        self.pack_colab_zip_chk.toggled.connect(self._update_colab_zip_hint)
+        self.output_ds_picker.textChanged.connect(self._update_colab_zip_hint)
         self.recursive_chk.toggled.connect(self._update_exclude_option)
         self.images_picker.textChanged.connect(self._schedule_scope_refresh)
         self.recursive_chk.toggled.connect(self._render_scope_hint)
@@ -488,6 +512,25 @@ class DatasetTab(QWidget):
         """排除 need_review 选项仅在递归扫描时生效：未开启递归时置灰（紧邻递归开关，无需额外说明）。"""
         self.exclude_need_review_chk.setEnabled(self.recursive_chk.isChecked())
         self.exclude_need_review_chk.setText(f"排除未复核的 {BUCKET_NEED_REVIEW} 子目录")
+
+    def _update_colab_zip_hint(self, *_args: object) -> None:
+        """勾选同时打包 Colab 压缩包时，实时显示目标 `.zip` 路径预览。"""
+        enabled = self.pack_colab_zip_chk.isChecked()
+        self.colab_zip_hint.setVisible(enabled)
+        if not enabled:
+            return
+        out_text = self.output_ds_picker.text().strip()
+        if not out_text:
+            self.colab_zip_hint.setText("请先指定数据集输出目录，将自动在同级目录生成同名 .zip 归档。")
+            return
+        try:
+            zip_target = default_colab_zip_path(Path(out_text))
+        except OSError:
+            self.colab_zip_hint.setText("将在数据集输出目录同级生成同名 .zip 归档（Zip64 无损，跳过 *.cache）。")
+            return
+        self.colab_zip_hint.setText(
+            f"将同步输出: {zip_target}（Zip64 无损归档，自动跳过 *.cache，如已存在将覆盖）"
+        )
 
     def _schedule_scope_refresh(self, *_args: object) -> None:
         """图片目录变化时延迟重新计数，避免逐字输入路径时反复遍历磁盘。"""
@@ -593,6 +636,7 @@ class DatasetTab(QWidget):
             exclude_subdirs=(
                 (BUCKET_NEED_REVIEW,) if self.exclude_need_review_chk.isChecked() else ()
             ),
+            pack_colab_zip=self.pack_colab_zip_chk.isChecked(),
         )
 
     def _on_scan(self) -> None:
@@ -663,8 +707,12 @@ class DatasetTab(QWidget):
 
         self._set_busy(True)
         self.log_box.clear()
-        self._append_log("开始转换标注并生成 YOLO26 数据集...")
-        self._set_status("正在转换标注并生成 YOLO26 数据集...", "busy")
+        if cfg.pack_colab_zip:
+            self._append_log("开始转换标注、生成 YOLO26 数据集并打包 Colab 压缩包...")
+            self._set_status("正在生成 YOLO26 数据集并打包 Colab 压缩包...", "busy")
+        else:
+            self._append_log("开始转换标注并生成 YOLO26 数据集...")
+            self._set_status("正在转换标注并生成 YOLO26 数据集...", "busy")
 
         self.build_worker = DatasetBuildWorker(cfg)
         self.build_worker.finished_result.connect(self._on_build_done)
@@ -721,6 +769,12 @@ class DatasetTab(QWidget):
 
         self._append_log(f"data.yaml 已生成: {result.data_yaml_path}")
         self._append_log(f"classes.txt 已生成: {result.classes_txt_path}")
+        if result.colab_zip_path is not None:
+            size_mb = result.colab_zip_size_bytes / (1024 * 1024)
+            self._append_log(
+                f"Colab 压缩包已生成: {result.colab_zip_path} ({size_mb:.1f} MB)，"
+                "可直接上传至 Google Drive 的 YoloStudio/datasets/ 目录。"
+            )
         self._append_log("data.yaml 路径已自动同步到「5. YOLO26 训练」。")
         if not result.val_count:
             self._append_log("[警告] 验证集为空，data.yaml 的 val 已指向训练集，验证指标不能反映泛化效果。")
@@ -731,7 +785,8 @@ class DatasetTab(QWidget):
             )
         self._append_warnings(result.warnings, prefix="[警告] ")
 
-        status = f"数据集已生成；有 {warn_count} 条告警，详见下方日志" if warn_count else "数据集已生成"
+        done_prefix = "数据集及 Colab 压缩包已生成" if result.colab_zip_path is not None else "数据集已生成"
+        status = f"{done_prefix}；有 {warn_count} 条告警，详见下方日志" if warn_count else done_prefix
         self._finish_status(status, "warn" if warn_count else "ok")
         self._refresh_send_btn()
         self.send_data_yaml.emit(self._last_yaml_path)

@@ -14,8 +14,10 @@
 from __future__ import annotations
 
 import json
+import zipfile
 from pathlib import Path
 
+import pytest
 import yaml
 from PIL import Image
 
@@ -23,7 +25,9 @@ from yolo_studio.core.dataset_converter import (
     AnnotationFormat,
     DatasetBuildConfig,
     build_yolo_dataset,
+    default_colab_zip_path,
     existing_split_dirs,
+    pack_colab_dataset_zip,
     preview_image_counts,
     scan_dataset,
 )
@@ -314,3 +318,112 @@ def test_discarded_subdir_ignored_across_preview_scan_and_build(tmp_path: Path) 
     assert res.classes == ["person"]
     built_names = {p.name for p in (tmp_path / "yolo_out" / "images").rglob("*.jpg")}
     assert built_names == {"keep1.jpg", "keep2.jpg"}
+
+
+def test_build_dataset_with_colab_zip_default_custom_and_guards(tmp_path: Path) -> None:
+    """验证生成数据集同步打包 Colab Zip64 归档：默认/自定义路径、仅归档标准文件、跳过杂物与安全校验。"""
+    raw_dir = tmp_path / "raw"
+    for idx in range(5):
+        img = raw_dir / f"s_{idx:02d}.jpg"
+        _write_dummy_image(img)
+        _write_json_ann(img, [_rect("player" if idx % 2 == 0 else "monster")])
+
+    out_dir = tmp_path / "datasets" / "custom_yolo26"
+    # 预先放入无关杂文件与旧 cache，验证归档仅收录标准 YOLO 数据集文件
+    out_dir.mkdir(parents=True)
+    (out_dir / "unrelated_note.txt").write_text("keep local only", encoding="utf-8")
+    (out_dir / "labels").mkdir(parents=True)
+    (out_dir / "labels" / "train.cache").write_bytes(b"stale-cache")
+
+    res = build_yolo_dataset(
+        DatasetBuildConfig(
+            images_dir=raw_dir,
+            output_dir=out_dir,
+            train_ratio=0.8,
+            val_ratio=0.2,
+            pack_colab_zip=True,
+        )
+    )
+    expected_zip = default_colab_zip_path(out_dir)
+    assert expected_zip == out_dir.parent / "custom_yolo26.zip"
+    assert res.colab_zip_path == expected_zip
+    assert expected_zip.is_file()
+    assert res.colab_zip_size_bytes == expected_zip.stat().st_size > 0
+    assert not expected_zip.with_name(f"{expected_zip.name}.tmp").exists()
+
+    with zipfile.ZipFile(expected_zip, "r") as zf:
+        infos = zf.infolist()
+        names = {info.filename for info in infos}
+        assert all(info.compress_type == zipfile.ZIP_STORED for info in infos)
+        assert "custom_yolo26/data.yaml" in names
+        assert "custom_yolo26/classes.txt" in names
+        assert all("\\" not in n for n in names)
+        assert not any(n.endswith(".cache") for n in names)
+        assert "custom_yolo26/unrelated_note.txt" not in names
+        train_imgs = [n for n in names if n.startswith("custom_yolo26/images/train/")]
+        val_imgs = [n for n in names if n.startswith("custom_yolo26/images/val/")]
+        assert len(train_imgs) == res.train_count
+        assert len(val_imgs) == res.val_count
+
+    # 自定义路径支持跨目录自动建父目录
+    custom_zip = tmp_path / "exports" / "my_colab_bundle.zip"
+    res_custom = build_yolo_dataset(
+        DatasetBuildConfig(
+            images_dir=raw_dir,
+            output_dir=out_dir,
+            train_ratio=0.8,
+            val_ratio=0.2,
+            pack_colab_zip=True,
+            colab_zip_path=custom_zip,
+        )
+    )
+    assert res_custom.colab_zip_path == custom_zip.resolve()
+    assert custom_zip.is_file()
+
+    # 独立打包函数同样校验输出路径不能位于数据集目录内部或指向已有目录
+    with pytest.raises(ValueError, match="目录内部"):
+        pack_colab_dataset_zip(out_dir, out_dir / "nested.zip")
+    with pytest.raises(ValueError, match="已有目录"):
+        pack_colab_dataset_zip(out_dir, tmp_path / "exports")
+
+    # build_yolo_dataset 在清理旧划分前提前校验非法 colab_zip_path，不破坏已有文件
+    marker = out_dir / "images" / "train" / "sentinel.txt"
+    marker.write_text("alive", encoding="utf-8")
+    with pytest.raises(ValueError, match="目录内部"):
+        build_yolo_dataset(
+            DatasetBuildConfig(
+                images_dir=raw_dir,
+                output_dir=out_dir,
+                pack_colab_zip=True,
+                colab_zip_path=out_dir / "bad.zip",
+            )
+        )
+    assert marker.is_file()
+
+
+def test_cli_dataset_colab_zip_flags(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """验证 `cli.py dataset` 支持 `--colab-zip` 与 `--colab-zip-path` 并打印压缩包结果。"""
+    from yolo_studio.cli import main as cli_main
+
+    raw_dir = tmp_path / "raw_cli"
+    for idx in range(4):
+        img = raw_dir / f"c_{idx}.jpg"
+        _write_dummy_image(img)
+        _write_json_ann(img, [_rect("loot")])
+
+    out_dir = tmp_path / "ds_cli"
+    code = cli_main(["dataset", "-i", str(raw_dir), "-o", str(out_dir), "--colab-zip"])
+    assert code == 0
+    captured = capsys.readouterr().out
+    expected_zip = (out_dir.parent / "ds_cli.zip").resolve()
+    assert expected_zip.is_file()
+    assert "Colab 压缩包已生成" in captured
+    assert str(expected_zip) in captured
+
+    # 仅传 --colab-zip-path 也会自动开启打包
+    custom_zip = tmp_path / "custom_out" / "pack.zip"
+    code2 = cli_main(
+        ["dataset", "-i", str(raw_dir), "-o", str(out_dir), "--colab-zip-path", str(custom_zip)]
+    )
+    assert code2 == 0
+    assert custom_zip.is_file()

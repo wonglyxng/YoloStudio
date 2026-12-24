@@ -217,3 +217,35 @@ def test_class_table_numeric_sort_and_missing_val_highlight(qt_app: QApplication
     assert tab.class_table.item(b_row, val_col).background().color().name() == "#fde2e1"
     assert tab.stat_cards[5].value_label.text() == "1"
     assert "缺少以下类别" in tab.log_box.toPlainText()
+
+
+def test_pack_colab_zip_checkbox_hint_and_build(qt_app: QApplication, tmp_path: Path) -> None:
+    """验证桌面端勾选同时打包 Colab 压缩包时实时预览目标路径，并在后台生成后产出 `.zip` 与日志提示。"""
+    raw_dir = _make_labeled_dir(tmp_path / "raw_colab", count=6)
+    out_dir = tmp_path / "out" / "my_ds"
+    tab = DatasetTab(tmp_path)
+    tab.set_frames_dir(str(raw_dir))
+    tab.output_ds_picker.setText(str(out_dir))
+
+    assert not tab.pack_colab_zip_chk.isChecked()
+    assert tab.colab_zip_hint.isHidden()
+
+    tab.pack_colab_zip_chk.setChecked(True)
+    assert not tab.colab_zip_hint.isHidden()
+    assert "my_ds.zip" in tab.colab_zip_hint.text()
+
+    out_dir2 = tmp_path / "out" / "my_ds_v2"
+    tab.output_ds_picker.setText(str(out_dir2))
+    assert "my_ds_v2.zip" in tab.colab_zip_hint.text()
+
+    tab._on_build()
+    _wait_idle(qt_app, tab)
+
+    expected_zip = out_dir2.parent / "my_ds_v2.zip"
+    assert expected_zip.is_file()
+    assert "Colab 压缩包已生成" in tab.log_box.toPlainText()
+    assert str(expected_zip.resolve()) in tab.log_box.toPlainText()
+    assert "Colab 压缩包已生成" in tab.summary_label.text()
+
+    tab.pack_colab_zip_chk.setChecked(False)
+    assert tab.colab_zip_hint.isHidden()

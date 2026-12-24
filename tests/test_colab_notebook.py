@@ -445,3 +445,54 @@ def test_summarize_results_csv_and_doc_index_consistency(tmp_path: Path) -> None
     assert first_line.startswith("# 005 ")
     assert "005_Google_Colab云端训练使用说明.md" in INDEX_PATH.read_text(encoding="utf-8")
     assert "005_Google_Colab云端训练使用说明.md" in README_PATH.read_text(encoding="utf-8")
+
+
+def test_converter_colab_zip_roundtrips_with_notebook_prepare_step(tmp_path: Path) -> None:
+    """端到端联调：`build_yolo_dataset(pack_colab_zip=True)` 产出的归档可被 Notebook 第 3 步无损消费。"""
+    from PIL import Image
+
+    from yolo_studio.core.dataset_converter import DatasetBuildConfig, build_yolo_dataset
+
+    raw_dir = tmp_path / "raw_e2e"
+    raw_dir.mkdir(parents=True)
+    for idx in range(5):
+        img = raw_dir / f"frame_{idx:02d}.jpg"
+        Image.new("RGB", (160, 120), color=(30, 80, 160)).save(img)
+        payload = {
+            "shapes": [
+                {
+                    "label": "player" if idx % 2 == 0 else "monster",
+                    "points": [[10, 10], [80, 70]],
+                    "shape_type": "rectangle",
+                }
+            ],
+            "imagePath": img.name,
+            "imageWidth": 160,
+            "imageHeight": 120,
+        }
+        img.with_suffix(".json").write_text(json.dumps(payload), encoding="utf-8")
+
+    ds_out = tmp_path / "datasets" / "custom_yolo26"
+    build_res = build_yolo_dataset(
+        DatasetBuildConfig(
+            images_dir=raw_dir,
+            output_dir=ds_out,
+            train_ratio=0.8,
+            val_ratio=0.2,
+            pack_colab_zip=True,
+        )
+    )
+    assert build_res.colab_zip_path is not None and build_res.colab_zip_path.is_file()
+
+    nb = _load_notebook()
+    ns = _exec_defs_and_constants(_get_cell_source(nb, "yolo26-colab-step3-dataset"))
+    prepare_local_dataset = ns["prepare_local_dataset"]
+
+    local_yaml, summary = prepare_local_dataset(build_res.colab_zip_path, tmp_path / "colab_ssd")
+    assert local_yaml.is_file()
+    assert summary["removed_caches"] == 0
+    assert summary["nc"] == len(build_res.classes)
+    assert summary["splits"]["train"]["images"] == build_res.train_count
+    assert summary["splits"]["val"]["images"] == build_res.val_count
+    rewritten = yaml.safe_load(local_yaml.read_text(encoding="utf-8"))
+    assert rewritten["path"] == str(local_yaml.parent.resolve())

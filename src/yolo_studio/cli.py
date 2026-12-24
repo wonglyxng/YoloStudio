@@ -85,6 +85,8 @@ def _cmd_dataset(args: argparse.Namespace) -> int:
         seed=args.seed,
         recursive=args.recursive,
         exclude_subdirs=() if args.include_need_review else (BUCKET_NEED_REVIEW,),
+        pack_colab_zip=bool(args.colab_zip or args.colab_zip_path),
+        colab_zip_path=Path(args.colab_zip_path) if args.colab_zip_path else None,
     )
     res = build_yolo_dataset(cfg)
     for warning in res.warnings[:50]:
@@ -93,6 +95,9 @@ def _cmd_dataset(args: argparse.Namespace) -> int:
         f"数据集生成成功: {res.data_yaml_path}\n"
         f"Train={res.train_count}, Val={res.val_count}, Test={res.test_count}, Classes={res.classes}"
     )
+    if res.colab_zip_path is not None:
+        size_mb = res.colab_zip_size_bytes / (1024 * 1024)
+        print(f"Colab 压缩包已生成: {res.colab_zip_path} ({size_mb:.1f} MB)")
     return 0
 
 
@@ -412,6 +417,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-need-review",
         action="store_true",
         help="递归扫描时同时纳入 need_review 子目录（默认排除未人工复核的样本）",
+    )
+    p_ds.add_argument(
+        "--colab-zip",
+        action="store_true",
+        help="生成数据集的同时打包 Google Colab 训练用 Zip64 归档（默认输出为 <输出目录>.zip，跳过 *.cache）",
+    )
+    p_ds.add_argument(
+        "--colab-zip-path",
+        default="",
+        help="可选，自定义 Colab 压缩包输出路径（指定该参数时自动启用打包；不得位于输出数据集目录内部）",
     )
     p_ds.set_defaults(func=_cmd_dataset)
 
