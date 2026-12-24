@@ -167,7 +167,7 @@ Notebook 支持三种配置模式（通过表单 `IMPORT_MODE` 切换）：
 
 2. **方式 B：直接粘贴本地 YoloStudio「复制 JSON」（`IMPORT_MODE = "pasted_json"`，最推荐复现本地实验）**
    - 在本地 YoloStudio **「5. YOLO26 训练」** 调好全部参数后，点击 **「复制 JSON」**；
-   - 在 Colab Notebook 第 4 步将 `IMPORT_MODE` 设为 `pasted_json`，把剪贴板里的 `"arguments": { ... }` 原样粘贴到代码区的 `PASTED_YOLOSTUDIO_JSON = """ ... """` 三引号内；
+   - 在 Colab Notebook 第 4 步将 `IMPORT_MODE` 设为 `pasted_json`，把剪贴板里的 `"arguments": { ... }` 原样粘贴到代码区的 `PASTED_YOLOSTUDIO_JSON = r""" ... """` 三引号内（**无需手动修改其中的 Windows 本地路径**，保留前缀 `r` 即可避免反斜杠转义报错）；
    - 默认勾选 `KEEP_COLAB_HW_OVERRIDES = True`：自动过滤 Windows 路径字段（`data`、`project`、`name`、`model` 等），100% 复用本地所有优化器、学习率与数据增强参数，同时保留 Colab 表单中的云端高吞吐硬件参数（`BATCH`、`WORKERS`、`CACHE`、`SAVE_PERIOD`），避免把本地小显存的 `batch=4/8` 直接照搬到云端 L4/A100 上。
 
 3. **方式 C：从 Drive 读取历史 `args.yaml` 复现（`IMPORT_MODE = "args_yaml_file"`）**

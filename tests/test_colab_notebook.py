@@ -202,12 +202,16 @@ def test_build_colab_train_plan_supports_json_yaml_and_cross_platform_resume(tmp
     drive_runs = tmp_path / "drive" / "runs" / "detect"
     drive_runs.mkdir(parents=True)
 
-    # 1) 粘贴 YoloStudio 第 5 页「复制 JSON」并开启 KEEP_COLAB_HW_OVERRIDES=True
-    pasted = """
+    # 1) 确认单元格源码使用原始字符串 r""" 防止 Windows 路径反斜杠被 Python 提前转义
+    cell4_source = _get_cell_source(nb, "yolo26-colab-step4-config")
+    assert 'PASTED_YOLOSTUDIO_JSON = r"""' in cell4_source
+
+    # 粘贴 YoloStudio 第 5 页「复制 JSON」并开启 KEEP_COLAB_HW_OVERRIDES=True
+    pasted = r"""
     === 训练超参数配置 (提交至 Ultralytics) ===
     "arguments": {
-      "data": "C:\\\\work\\\\pyspace\\\\YoloStudio\\\\datasets\\\\custom_yolo26\\\\data.yaml",
-      "project": "C:\\\\work\\\\pyspace\\\\YoloStudio\\\\runs\\\\detect",
+      "data": "C:\\work\\pyspace\\YoloStudio\\datasets\\custom_yolo26\\data.yaml",
+      "project": "C:\\work\\pyspace\\YoloStudio\\runs\\detect",
       "name": "local_exp",
       "epochs": 180,
       "imgsz": 960,
@@ -222,6 +226,12 @@ def test_build_colab_train_plan_supports_json_yaml_and_cross_platform_resume(tmp
     },
     [提示] 示例提示
     """
+    # 同时验证即便误删 r 前缀导致单反斜杠（如 C:\work\pyspace），容错解析也能成功提取超参
+    parsed_fallback = ns["parse_train_arguments_text"](
+        '"arguments": {"data": "C:\\work\\pyspace\\data.yaml", "epochs": 120, "lr0": 0.001}'
+    )
+    assert parsed_fallback["epochs"] == 120
+    assert parsed_fallback["lr0"] == pytest.approx(0.001)
     plan_json = build_plan(
         local_data_yaml=local_yaml,
         drive_runs_dir=drive_runs,
