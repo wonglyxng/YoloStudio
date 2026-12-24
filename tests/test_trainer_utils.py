@@ -297,6 +297,19 @@ def test_apply_hyp_preset_and_build_train_kwargs(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="未知的训练超参数预设"):
         apply_hyp_preset(cfg, "not_exists")
 
+    # 验证热启动增量微调预设（低学习率、短预热与温和增强）
+    cfg_inc = TrainConfig(data_yaml=data_yaml, epochs=50, patience=20)
+    apply_hyp_preset(cfg_inc, "best_pt_incremental")
+    kw_inc = build_train_kwargs(cfg_inc)
+    assert kw_inc["optimizer"] == "AdamW"
+    assert kw_inc["lr0"] == pytest.approx(0.0003)
+    assert kw_inc["lrf"] == pytest.approx(0.05)
+    assert kw_inc["warmup_epochs"] == pytest.approx(2.0)
+    assert kw_inc["nbs"] == 16
+    assert kw_inc["cos_lr"] is True
+    assert kw_inc["mosaic"] == pytest.approx(0.3)
+    assert kw_inc["close_mosaic"] == 10
+
 
 def test_train_yolo26_emits_submitted_and_effective_hyperparams_to_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

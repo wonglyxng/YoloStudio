@@ -23,11 +23,14 @@ from PIL import Image
 
 from yolo_studio.core.dataset_converter import (
     AnnotationFormat,
+    ColabPackageMode,
     DatasetBuildConfig,
     build_yolo_dataset,
+    default_colab_sync_dir,
     default_colab_zip_path,
     existing_split_dirs,
     pack_colab_dataset_zip,
+    pack_colab_incremental_sync,
     preview_image_counts,
     scan_dataset,
 )
@@ -427,3 +430,153 @@ def test_cli_dataset_colab_zip_flags(tmp_path: Path, capsys: pytest.CaptureFixtu
     )
     assert code2 == 0
     assert custom_zip.is_file()
+
+    # 增量同步 + JPG 瘦身 CLI 参数
+    sync_dir = tmp_path / "custom_sync"
+    code3 = cli_main(
+        [
+            "dataset",
+            "-i",
+            str(raw_dir),
+            "-o",
+            str(out_dir),
+            "--colab-sync-dir",
+            str(sync_dir),
+            "--colab-jpeg-quality",
+            "95",
+        ]
+    )
+    assert code3 == 0
+    out3 = capsys.readouterr().out
+    assert "Colab 增量同步已更新" in out3
+    assert "labels_and_splits.zip" in out3
+    assert (sync_dir / "labels_and_splits.zip").is_file()
+    assert (sync_dir / "image_packs" / "pack_0001.zip").is_file()
+
+    # 完整单包与增量同步不能同时指定
+    code_conflict = cli_main(
+        ["dataset", "-i", str(raw_dir), "-o", str(out_dir), "--colab-zip", "--colab-incremental"]
+    )
+    assert code_conflict == 2
+    assert "不能同时指定" in capsys.readouterr().err
+
+    # 非法 JPEG 质量返回退出码 2
+    code_bad_q = cli_main(
+        ["dataset", "-i", str(raw_dir), "-o", str(out_dir), "--colab-zip", "--colab-jpeg-quality", "105"]
+    )
+    assert code_bad_q == 2
+
+
+def test_colab_incremental_sync_and_png_to_jpeg_slim(tmp_path: Path) -> None:
+    """验证增量同步打包：首次全量、改标零新图、新增仅打增量包、PNG转高质量JPG且不改本地原图。"""
+    raw_dir = tmp_path / "raw_inc"
+    raw_dir.mkdir(parents=True)
+    # 生成 4 张不同像素的 PNG（含 RGBA 透明模式）与 1 张 JPG
+    for idx in range(4):
+        img_p = raw_dir / f"png_{idx}.png"
+        mode = "RGBA" if idx == 0 else "RGB"
+        color = (20 + idx * 40, 80, 180, 255) if mode == "RGBA" else (20 + idx * 40, 80, 180)
+        Image.new(mode, (160, 120), color=color).save(img_p)
+        _write_json_ann(img_p, [_rect("player")], size=(160, 120))
+    jpg_p = raw_dir / "orig_jpg.jpg"
+    Image.new("RGB", (160, 120), color=(210, 40, 90)).save(jpg_p)
+    _write_json_ann(jpg_p, [_rect("monster")], size=(160, 120))
+
+    out_dir = tmp_path / "datasets" / "custom_yolo26"
+    # 第 1 轮：全量 5 张图打入 pack_0001.zip，4 张 PNG 转为 JPG(95%)，本地原图仍保留 .png
+    res1 = build_yolo_dataset(
+        DatasetBuildConfig(
+            images_dir=raw_dir,
+            output_dir=out_dir,
+            train_ratio=0.8,
+            val_ratio=0.2,
+            seed=11,
+            colab_package_mode=ColabPackageMode.INCREMENTAL,
+            colab_jpeg_quality=95,
+        )
+    )
+    assert res1.colab_package_mode == "incremental"
+    assert res1.colab_zip_path is None
+    assert res1.colab_sync_summary is not None
+    s1 = res1.colab_sync_summary
+    assert s1.sync_dir == default_colab_sync_dir(out_dir)
+    assert s1.new_images_count == 5
+    assert s1.reused_images_count == 0
+    assert s1.jpeg_converted_count == 4
+    assert s1.new_image_pack_path is not None and s1.new_image_pack_path.name == "pack_0001.zip"
+    assert len(s1.files_to_upload) == 2
+    assert len(list((out_dir / "images").rglob("*.png"))) == 4  # 本地原数据集仍为 PNG
+
+    with zipfile.ZipFile(s1.new_image_pack_path, "r") as zf:
+        pack1_names = set(zf.namelist())
+        assert len(pack1_names) == 5
+        assert all(n.startswith("images/") and n.endswith(".jpg") for n in pack1_names)
+
+    # 第 2 轮：只修改标注并更换划分种子（不加新图），验证不生成新图片包、仅刷新 labels_and_splits.zip
+    _write_json_ann(raw_dir / "png_0.png", [_rect("loot")], size=(160, 120))
+    res2 = build_yolo_dataset(
+        DatasetBuildConfig(
+            images_dir=raw_dir,
+            output_dir=out_dir,
+            train_ratio=0.6,
+            val_ratio=0.4,
+            seed=99,
+            colab_package_mode=ColabPackageMode.INCREMENTAL,
+            colab_jpeg_quality=95,
+        )
+    )
+    assert res2.colab_sync_summary is not None
+    s2 = res2.colab_sync_summary
+    assert s2.new_images_count == 0
+    assert s2.reused_images_count == 5
+    assert s2.new_image_pack_path is None
+    assert s2.total_image_packs == 1
+    assert [fp.name for fp, _ in s2.files_to_upload] == ["labels_and_splits.zip"]
+
+    # 第 3 轮：新增 2 张新像素 PNG，验证只将这 2 张打入 pack_0002.zip
+    for idx in range(2):
+        new_img = raw_dir / f"added_{idx}.png"
+        Image.new("RGB", (160, 120), color=(15, 220 - idx * 60, 30)).save(new_img)
+        _write_json_ann(new_img, [_rect("boss")], size=(160, 120))
+    res3 = build_yolo_dataset(
+        DatasetBuildConfig(
+            images_dir=raw_dir,
+            output_dir=out_dir,
+            train_ratio=0.8,
+            val_ratio=0.2,
+            seed=42,
+            colab_package_mode=ColabPackageMode.INCREMENTAL,
+            colab_jpeg_quality=95,
+        )
+    )
+    assert res3.colab_sync_summary is not None
+    s3 = res3.colab_sync_summary
+    assert s3.new_images_count == 2
+    assert s3.reused_images_count == 5
+    assert s3.jpeg_converted_count == 2
+    assert s3.total_image_packs == 2
+    assert s3.new_image_pack_path is not None and s3.new_image_pack_path.name == "pack_0002.zip"
+    with zipfile.ZipFile(s3.new_image_pack_path, "r") as zf:
+        assert len(zf.namelist()) == 2
+
+    # 完整单包同样支持 PNG 转高质量 JPG 瘦身
+    res_full_jpg = build_yolo_dataset(
+        DatasetBuildConfig(
+            images_dir=raw_dir,
+            output_dir=out_dir,
+            colab_package_mode=ColabPackageMode.FULL_ZIP,
+            colab_jpeg_quality=95,
+        )
+    )
+    assert res_full_jpg.colab_zip_path is not None
+    assert res_full_jpg.colab_jpeg_converted_count == 6
+    with zipfile.ZipFile(res_full_jpg.colab_zip_path, "r") as zf:
+        img_entries = [n for n in zf.namelist() if "/images/" in n]
+        assert len(img_entries) == 7
+        assert all(n.endswith(".jpg") for n in img_entries)
+
+    # 安全校验：同步目录与输出目录互相包含或质量非法均抛 ValueError
+    with pytest.raises(ValueError, match="互相包含"):
+        pack_colab_incremental_sync(out_dir, out_dir / "nested_sync")
+    with pytest.raises(ValueError, match="colab_jpeg_quality"):
+        pack_colab_incremental_sync(out_dir, tmp_path / "sync_bad", jpeg_quality=101)

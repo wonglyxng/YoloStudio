@@ -25,37 +25,48 @@ flowchart LR
 
 ## 2. 准备工作
 
-### 2.1 在本地生成并打包 YOLO26 数据集
+### 2.1 在本地生成并打包 YOLO26 数据集（支持增量同步与高质量 JPG 瘦身）
 
-本项目已在**桌面界面**与**命令行控制台**内置同步打包 Google Colab 压缩包能力（自动启用 **Zip64** 突破 2GB/4GB 体积限制、采用 `ZIP_STORED` 仅归档不二次压缩大幅提速、统一 POSIX `/` 路径并自动跳过 `*.cache` 与目录内无关杂文件）：
+本项目已在**桌面界面**与**命令行控制台**内置 Google Colab 同步打包能力，提供两种模式与可选图片瘦身：
+
+- **增量同步包（强烈推荐）**：按图片内容 SHA-256 哈希去重并维护本地账本 `sync_manifest.json`。老图打包一次写入 `image_packs/pack_0001.zip` 后**永不重传**；以后每次只新增几张图时仅生成几 MB 的 `image_packs/pack_0002.zip`，改标注或重新划分比例时甚至只需覆盖上传约 **1 MB** 的 `labels_and_splits.zip`。
+- **完整单压缩包（`.zip`）**：每次生成一个独立的 `<目录名>.zip`（Zip64 `ZIP_STORED` 仅归档、自动跳过 `*.cache`），适合一次性导出。
+- **可选 PNG 转高质量 JPG 瘦身（95%）**：仅在写入 Colab 压缩包时将 `.png`/`.bmp`/`.tif`/`.tiff` 转为 4:4:4 无色度下采样的 95% 高质量 RGB JPEG（通常可将 ~3.7 GB 的无损 PNG 缩减至 ~400 MB），**绝不修改本地原图与本地数据集目录**。
+
+具体操作方式：
 
 - **方式 1：桌面 GUI 一键同步打包（推荐）**
-  在 YoloStudio **「4. 数据集准备」** 的「2. 划分与输出 → 附加选项」中勾选 **「同时打包 Google Colab 训练压缩包 (.zip)」**，再点击 **「生成 YOLO26 数据集 (data.yaml)」**，工具会在数据集目录同级自动产出 `<目录名>.zip`（默认 `datasets/custom_yolo26.zip`）。
+  1. 在 YoloStudio **「4. 数据集准备」** 的「2. 划分与输出 → 附加选项」中勾选 **「同时打包 Google Colab 训练数据」**；
+  2. 模式默认即为 **「增量同步包 (仅传新图+标注，推荐)」**（也可按需切回「完整单压缩包 (.zip)」）；
+  3. 如果原始图片为无损 `.png`，建议勾选 **「打包时将 PNG 等无损图转为高质量 JPG (95%) 瘦身（不改本地原图）」**；
+  4. 点击 **「生成 YOLO26 数据集 (data.yaml)」**，完成后右侧日志会明确列出**本次仅需上传哪 1～2 个文件**及其体积。
 - **方式 2：命令行控制台一键生成并打包**
-  在仓库根目录执行 `cli.py dataset` 时追加 `--colab-zip`（可用 `--colab-zip-path` 自定义输出路径，显式传入 `--colab-zip-path` 时也会自动开启打包）：
   ```powershell
-  # 生成标准数据集的同时在同级输出 datasets\custom_yolo26.zip
-  .venv\Scripts\python.exe cli.py dataset -i "data\raw_frames" -o "datasets\custom_yolo26" -r --train-ratio 0.8 --val-ratio 0.2 --colab-zip
+  # 推荐：生成数据集 + 增量同步包 + PNG 转 95% 高质量 JPG 瘦身
+  .venv\Scripts\python.exe cli.py dataset -i "data\raw_frames" -o "datasets\custom_yolo26" -r --train-ratio 0.8 --val-ratio 0.2 --colab-incremental --colab-jpeg-quality 95
 
-  # 如需自定义压缩包输出路径（不得位于输出数据集目录内部）
-  .venv\Scripts\python.exe cli.py dataset -i "data\raw_frames" -o "datasets\custom_yolo26" -r --colab-zip-path "datasets\my_colab_bundle.zip"
+  # 如需自定义增量同步目录（传入 --colab-sync-dir 会自动开启增量同步模式）
+  .venv\Scripts\python.exe cli.py dataset -i "data\raw_frames" -o "datasets\custom_yolo26" -r --colab-sync-dir "datasets\my_sync" --colab-jpeg-quality 95
+
+  # 备选：打包单个完整 .zip（同样支持附加 --colab-jpeg-quality 95）
+  .venv\Scripts\python.exe cli.py dataset -i "data\raw_frames" -o "datasets\custom_yolo26" -r --colab-zip --colab-jpeg-quality 95
   ```
-- **方式 3：仅对已有数据集目录单独补打压缩包（无需重新划分）**
-  如果 `datasets/custom_yolo26/` 已经生成好、只想直接打包：
+- **方式 3：仅对已有数据集目录单独执行增量打包（无需重新划分）**
   ```powershell
-  .venv\Scripts\python.exe -c "from pathlib import Path; from yolo_studio.core.dataset_converter import pack_colab_dataset_zip; p, n = pack_colab_dataset_zip(Path('datasets/custom_yolo26')); print(f'打包完成: {p} ({n/1024/1024:.1f} MB)')"
+  .venv\Scripts\python.exe -c "from pathlib import Path; from yolo_studio.core.dataset_converter import pack_colab_incremental_sync; s = pack_colab_incremental_sync(Path('datasets/custom_yolo26'), jpeg_quality=95); print('同步目录:', s.sync_dir, '新增图:', s.new_images_count, '复用老图:', s.reused_images_count); [print('  上传:', p.relative_to(s.sync_dir).as_posix(), f'{sz/1024/1024:.2f} MB') for p, sz in s.files_to_upload]"
   ```
 
-生成的标准目录与归档结构如下：
+增量同步目录产物结构如下：
 
 ```text
 datasets/
-├── custom_yolo26/
-│   ├── images/{train,val,test}/
-│   ├── labels/{train,val,test}/
-│   ├── classes.txt
-│   └── data.yaml
-└── custom_yolo26.zip              # 可直接上传至 Google Drive
+├── custom_yolo26/                         # 本地标准数据集（保持原始格式不变）
+└── custom_yolo26_colab_sync/              # 增量同步目录
+    ├── image_packs/
+    │   ├── pack_0001.zip                  # 第 1 次传：老图基础包（以后永不动）
+    │   └── pack_0002.zip                  # 后续每次新增样本才产生的新图小包
+    ├── labels_and_splits.zip              # 每次覆盖上传（含全部 .txt 标注 + train/val 清单 + data.yaml，约 0.5~2 MB）
+    └── sync_manifest.json                 # 本地增量账本（留在本机即可，无需上传）
 ```
 
 > [!WARNING]
@@ -69,14 +80,19 @@ datasets/
 ```text
 MyDrive/YoloStudio/
 ├── datasets/
-│   └── custom_yolo26.zip          # 第 2.1 步打包好的数据集归档
-├── weights/                       # （可选）存放微调起始权重或跨机续训用 last.pt
-├── configs/                       # （可选）存放本地历史 args.yaml
+│   ├── custom_yolo26_colab_sync/          # 增量同步目录（推荐）
+│   │   ├── image_packs/
+│   │   │   ├── pack_0001.zip              # 首次上传一次
+│   │   │   └── pack_0002.zip              # 以后只传新增的 pack_XXXX.zip
+│   │   └── labels_and_splits.zip          # 每次改标/加图后覆盖上传这 1 个极小包
+│   └── custom_yolo26.zip                  # （可选）完整单包模式时放这里
+├── weights/                               # （可选）存放微调起始 best.pt 或跨机续训用 last.pt
+├── configs/                               # （可选）存放本地历史 args.yaml
 └── runs/
-    └── detect/                    # Colab 训练产物自动落盘于此
+    └── detect/                            # Colab 训练产物自动落盘于此
 ```
 
-将 `datasets/custom_yolo26.zip` 上传至 `MyDrive/YoloStudio/datasets/`。
+以后每次迭代，只需对照 YoloStudio 日志里的**「本次仅需上传以下文件」**，将新增的 `pack_XXXX.zip` 拖入 `image_packs/` 并用新的 `labels_and_splits.zip` 覆盖旧文件即可。
 
 ### 2.3 在 Google Colab 中打开 Notebook 并选择 GPU
 
@@ -129,14 +145,12 @@ Notebook 共分为 **8 个可折叠表单单元格**，从上到下依次执行�
 - 填写 `DRIVE_ROOT`（默认 `/content/drive/MyDrive/YoloStudio`）并完成 Google Drive 授权。
 - 自动建立 `datasets/`、`weights/`、`configs/`、`runs/detect/` 四个子目录，并列出已有文件清单方便复制路径。
 
-### 步骤 3：准备数据集（解压到本地 SSD 并自动重写 `data.yaml`）
+### 步骤 3：准备数据集（兼容增量同步目录与完整单包，自动重写 `data.yaml`）
 
-- 将 `DATASET_SOURCE` 指向 Drive 中的 `.zip` / `.tar.gz` 压缩包（默认 `/content/drive/MyDrive/YoloStudio/datasets/custom_yolo26.zip`），也支持指向已解压目录。
-- Notebook 会自动完成以下工作：
-  1. 将归档安全解压到 Colab 本地高速 SSD（`/content/datasets/<名称>`），并在同一会话二次调参时自动复用避免重复解压（需覆盖时勾选 `FORCE_REFRESH_LOCAL`）；
-  2. 清理压缩包中可能误带入的 Windows `labels/*.cache`；
-  3. 自动定位 `data.yaml`（无论压缩包是否多包了一层根目录），备份原文件为 `data.original.yaml`，并将 `path` 与反斜杠路径重写为 Colab Linux 路径；
-  4. 校验并打印 `train` / `val` / `test` 图片数、标签数、体积与类别清单。
+- 将 `DATASET_SOURCE` 指向 Drive 中的增量同步目录（默认 `/content/drive/MyDrive/YoloStudio/datasets/custom_yolo26_colab_sync`）或单个完整 `.zip`/`.tar.gz` 压缩包（如 `/content/drive/MyDrive/YoloStudio/datasets/custom_yolo26.zip`），Notebook 会自动识别模式：
+  1. **增量同步目录模式**：按序号遍历 `image_packs/pack_*.zip`，自动跳过同一会话中已解压过的老图片包（记录于 `.applied_packs.json`），仅解压新增图片包，随后清空旧 `labels/` 并覆盖解压最新 `labels_and_splits.zip`，同时强校验清单引用的每张图片均已就绪（漏传增量包时会立即报错提醒）；
+  2. **完整单包 / 普通目录模式**：安全解压或拷贝到 Colab 本地高速 SSD（`/content/datasets/<名称>`），并在同一会话二次调参时自动复用避免重复解压（需覆盖时勾选 `FORCE_REFRESH_LOCAL`）；
+  3. 两种模式均会自动清理残留 `*.cache`、备份 `data.original.yaml`、重写 `data.yaml` 的 Linux 绝对路径，并打印 `train` / `val` / `test` 图片数、标签数、体积与类别清单。
 
 ### 步骤 4：配置训练超参数（3 种与 YoloStudio 对齐的方式）
 
@@ -146,7 +160,8 @@ Notebook 支持三种配置模式（通过表单 `IMPORT_MODE` 切换）：
    - 直接选择与本地 YoloStudio 完全一致的 `PRESET`：
      - `default`：通用自然场景（Ultralytics 默认，`optimizer="auto"`、`Mosaic=1.0`、`Scale=0.5`）；
      - `game_ui`：游戏画面 / UI 弱增强（`AdamW`、`LR0=0.001`、`NBS=16`、`Mosaic=0.0`、去畸变）；
-     - `small_sample_finetune`：小样本 / 小目标平稳微调（`AdamW`、`LR0=0.001`、`NBS=16`、`cos_lr=True`、`Mosaic=0.5`、`Scale=0.25`）。
+     - `small_sample_finetune`：小样本 / 小目标平稳微调（`AdamW`、`LR0=0.001`、`NBS=16`、`cos_lr=True`、`Mosaic=0.5`、`Scale=0.25`）；
+     - `best_pt_incremental`：**已有权重热启动微调**（`AdamW`、低 `LR0=0.0003`、`Warmup=2.0`、`NBS=16`、`cos_lr=True`、`Mosaic=0.3`、`Scale=0.2`），专为**新增少量样本后基于上一轮 `best.pt` 做短轮微调**设计——搭配将 `MODEL` 设为 Drive 上一轮 `best.pt` 路径、保持 `RESUME=False`、`EPOCHS=40~60`、`PATIENCE=15~20`，用 L4 通常 8～15 分钟即可收敛并避免灾难性遗忘。
    - 在表单中设置 `MODEL`（官方名或 Drive 中自定义 `.pt` 路径）、`EPOCHS`、`IMGSZ`、`BATCH`、`NBS`（`0` 表示沿用预设/导入值）、`PATIENCE`、`WORKERS`、`CACHE`、`SAVE_PERIOD` 等。
    - 如需追加其他 Ultralytics 参数（如 `box=7.5, weight_decay=0.0005, freeze=10`），直接填到 `EXTRA_ARGS_TEXT`。
 
@@ -231,6 +246,7 @@ Notebook 支持三种配置模式（通过表单 `IMPORT_MODE` 切换）：
 | :--- | :--- | :--- |
 | 第 1 步提示未检测到 GPU | 运行时仍为默认 CPU | 顶部菜单 **代码执行程序 → 更改运行时类型 → 选择 L4 / A100 / T4** 后重跑第 1 步 |
 | 报错找不到 `C:\work\...\xxx.jpg` | 压缩包带入了 Windows 生成的 `labels/*.cache`，或直接读了未重写的 `data.yaml` | 保持第 3 步 `CLEAN_LABEL_CACHES = True` 并勾选 `FORCE_REFRESH_LOCAL = True` 重跑第 3 步 |
+| 增量模式报错「划分清单中有 N 张图片在本地图像池中缺失」 | 本次更新了 `labels_and_splits.zip`，但漏传了新增的 `image_packs/pack_XXXX.zip` 到 Drive | 将本地 `*_colab_sync/image_packs/` 中缺的 `pack_XXXX.zip` 补传到 Drive 后重跑第 3 步 |
 | 每个 Epoch 耗时长、GPU 利用率波动极低 | 直接从 Google Drive 挂载目录读图，或 `WORKERS` 过小 | 确认第 5 步打印的 `data` 指向 `/content/datasets/...`（本地 SSD）；高 RAM 实例可将 `CACHE` 设为 `ram` |
 | CUDA Out of Memory（显存不足） | `IMGSZ` 与 `BATCH` 组合超出显存上限，或模型过大 | 调小 `BATCH`（或设为 `-1` 自动探测），必要时将 `CACHE` 改回 `false` 或切换更大显存 GPU（L4 → A100） |
 | 勾选 `CACHE = "ram"` 后会话崩溃重启 | 图像解码缓存超出容器系统内存 | 切换为 **高 RAM** 运行时，或将 `CACHE` 改为 `disk` / `false`（Colab 本地 SSD 本身读取已非常快） |

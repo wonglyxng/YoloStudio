@@ -63,14 +63,48 @@ def _cmd_extract(args: argparse.Namespace) -> int:
     return 0 if not res.errors else 1
 
 
+def _format_cli_size(num_bytes: int) -> str:
+    """将字节数格式化为 KB / MB / GB 易读文本。"""
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    if num_bytes < 1024 ** 3:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{num_bytes / (1024 ** 3):.2f} GB"
+
+
 def _cmd_dataset(args: argparse.Namespace) -> int:
-    """执行 `dataset` 子命令生成 YOLO 数据集并输出划分统计，成功返回 0。"""
+    """执行 `dataset` 子命令生成 YOLO 数据集（可选同步产出 Colab 完整包或增量同步包），成功返回 0。"""
     from yolo_studio.core.dataset_converter import (
         AnnotationFormat,
+        ColabPackageMode,
         DatasetBuildConfig,
         build_yolo_dataset,
     )
     from yolo_studio.core.mllm_reviewer import BUCKET_NEED_REVIEW
+
+    want_full = bool(args.colab_zip or args.colab_zip_path)
+    want_inc = bool(args.colab_incremental or args.colab_sync_dir)
+    if want_full and want_inc:
+        print(
+            "[ERROR] 不能同时指定完整单包（--colab-zip/--colab-zip-path）与增量同步（--colab-incremental/--colab-sync-dir），请二选一。",
+            file=sys.stderr,
+        )
+        return 2
+
+    jpeg_quality = int(args.colab_jpeg_quality)
+    if jpeg_quality != 0 and not (1 <= jpeg_quality <= 100):
+        print(
+            f"[ERROR] --colab-jpeg-quality 必须为 0（保留原图）或 1..100，当前值: {jpeg_quality}",
+            file=sys.stderr,
+        )
+        return 2
+
+    if want_inc:
+        colab_mode = ColabPackageMode.INCREMENTAL
+    elif want_full:
+        colab_mode = ColabPackageMode.FULL_ZIP
+    else:
+        colab_mode = ColabPackageMode.NONE
 
     cfg = DatasetBuildConfig(
         images_dir=Path(args.images),
@@ -85,8 +119,11 @@ def _cmd_dataset(args: argparse.Namespace) -> int:
         seed=args.seed,
         recursive=args.recursive,
         exclude_subdirs=() if args.include_need_review else (BUCKET_NEED_REVIEW,),
-        pack_colab_zip=bool(args.colab_zip or args.colab_zip_path),
+        pack_colab_zip=(colab_mode == ColabPackageMode.FULL_ZIP),
         colab_zip_path=Path(args.colab_zip_path) if args.colab_zip_path else None,
+        colab_package_mode=colab_mode,
+        colab_sync_dir=Path(args.colab_sync_dir) if args.colab_sync_dir else None,
+        colab_jpeg_quality=jpeg_quality,
     )
     res = build_yolo_dataset(cfg)
     for warning in res.warnings[:50]:
@@ -96,8 +133,30 @@ def _cmd_dataset(args: argparse.Namespace) -> int:
         f"Train={res.train_count}, Val={res.val_count}, Test={res.test_count}, Classes={res.classes}"
     )
     if res.colab_zip_path is not None:
-        size_mb = res.colab_zip_size_bytes / (1024 * 1024)
-        print(f"Colab 压缩包已生成: {res.colab_zip_path} ({size_mb:.1f} MB)")
+        jpg_note = (
+            f"，已将 {res.colab_jpeg_converted_count} 张无损图转为 JPG({jpeg_quality}%)"
+            if res.colab_jpeg_converted_count
+            else ""
+        )
+        print(
+            f"Colab 压缩包已生成: {res.colab_zip_path} ({_format_cli_size(res.colab_zip_size_bytes)}{jpg_note})"
+        )
+    elif res.colab_sync_summary is not None:
+        sync = res.colab_sync_summary
+        jpg_note = (
+            f"，新图已转 JPG({jpeg_quality}%) {sync.jpeg_converted_count} 张"
+            if sync.jpeg_converted_count
+            else ""
+        )
+        print(
+            f"Colab 增量同步已更新: {sync.sync_dir}\n"
+            f"  图片增量: 新增 {sync.new_images_count} 张 / 复用已有 {sync.reused_images_count} 张"
+            f"（累计 {sync.total_image_packs} 个图片包{jpg_note}）\n"
+            f"  本次仅需上传以下 {len(sync.files_to_upload)} 个文件到 Google Drive:"
+        )
+        for fp, sz in sync.files_to_upload:
+            rel_txt = fp.relative_to(sync.sync_dir).as_posix()
+            print(f"    - {rel_txt} ({_format_cli_size(sz)}) -> {fp}")
     return 0
 
 
@@ -421,12 +480,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument(
         "--colab-zip",
         action="store_true",
-        help="生成数据集的同时打包 Google Colab 训练用 Zip64 归档（默认输出为 <输出目录>.zip，跳过 *.cache）",
+        help="生成数据集的同时打包 Google Colab 完整 Zip64 归档（默认输出为 <输出目录>.zip，跳过 *.cache）",
     )
     p_ds.add_argument(
         "--colab-zip-path",
         default="",
-        help="可选，自定义 Colab 压缩包输出路径（指定该参数时自动启用打包；不得位于输出数据集目录内部）",
+        help="可选，自定义 Colab 完整压缩包输出路径（指定时自动开启完整单包打包；不得位于输出数据集目录内部）",
+    )
+    p_ds.add_argument(
+        "--colab-incremental",
+        action="store_true",
+        help=(
+            "生成数据集的同时输出 Google Colab 增量同步目录（默认 <输出目录>_colab_sync/，"
+            "按内容哈希仅将新增图片打入新 pack_XXXX.zip，并刷新极小的 labels_and_splits.zip）"
+        ),
+    )
+    p_ds.add_argument(
+        "--colab-sync-dir",
+        default="",
+        help="可选，自定义 Colab 增量同步目录路径（指定时自动开启增量同步打包；不得与输出数据集目录互相包含）",
+    )
+    p_ds.add_argument(
+        "--colab-jpeg-quality",
+        type=int,
+        default=0,
+        help="可选，打包 Colab 归档时将无损 PNG/BMP/TIFF 转为该质量（1..100，推荐 95）的 RGB JPG 瘦身；0=保留原图（不改本地原图）",
     )
     p_ds.set_defaults(func=_cmd_dataset)
 
@@ -435,9 +513,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("-m", "--model", default="yolo26s.pt", help="YOLO26 权重文件；续训时可直接指定 last.pt")
     p_tr.add_argument(
         "--preset",
-        choices=("default", "game_ui", "small_sample_finetune"),
+        choices=("default", "game_ui", "small_sample_finetune", "best_pt_incremental"),
         default="",
-        help="可选超参数预设：default(通用自然场景) / game_ui(游戏与UI弱增强) / small_sample_finetune(小样本微调)",
+        help=(
+            "可选超参数预设：default(通用自然场景) / game_ui(游戏与UI弱增强) / "
+            "small_sample_finetune(小样本微调) / best_pt_incremental(已有 best.pt 加样本热启动低学习率微调)"
+        ),
     )
     p_tr.add_argument("--epochs", type=int, default=100)
     p_tr.add_argument("--imgsz", type=int, default=640)

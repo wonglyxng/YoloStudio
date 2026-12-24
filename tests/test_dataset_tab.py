@@ -22,7 +22,7 @@ from PIL import Image
 from PyQt6.QtCore import QCoreApplication, Qt
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
-from yolo_studio.core.dataset_converter import AnnotationFormat, DatasetBuildResult
+from yolo_studio.core.dataset_converter import AnnotationFormat, ColabPackageMode, DatasetBuildResult
 from yolo_studio.gui.common import PathPickerRow
 from yolo_studio.gui.tab_dataset import DatasetTab
 
@@ -220,7 +220,7 @@ def test_class_table_numeric_sort_and_missing_val_highlight(qt_app: QApplication
 
 
 def test_pack_colab_zip_checkbox_hint_and_build(qt_app: QApplication, tmp_path: Path) -> None:
-    """验证桌面端勾选同时打包 Colab 压缩包时实时预览目标路径，并在后台生成后产出 `.zip` 与日志提示。"""
+    """验证桌面端 Colab 打包选项（默认增量同步、JPG 瘦身、切换完整单包）预览与后台产出。"""
     raw_dir = _make_labeled_dir(tmp_path / "raw_colab", count=6)
     out_dir = tmp_path / "out" / "my_ds"
     tab = DatasetTab(tmp_path)
@@ -228,24 +228,51 @@ def test_pack_colab_zip_checkbox_hint_and_build(qt_app: QApplication, tmp_path: 
     tab.output_ds_picker.setText(str(out_dir))
 
     assert not tab.pack_colab_zip_chk.isChecked()
+    assert not tab.colab_mode_combo.isEnabled()
+    assert not tab.colab_jpg_chk.isEnabled()
     assert tab.colab_zip_hint.isHidden()
 
+    # 1) 勾选后默认启用增量同步包模式并实时预览同步目录
     tab.pack_colab_zip_chk.setChecked(True)
+    assert tab.colab_mode_combo.isEnabled()
+    assert tab.colab_jpg_chk.isEnabled()
     assert not tab.colab_zip_hint.isHidden()
-    assert "my_ds.zip" in tab.colab_zip_hint.text()
+    assert "my_ds_colab_sync" in tab.colab_zip_hint.text()
+
+    tab.colab_jpg_chk.setChecked(True)
+    assert "95% JPG" in tab.colab_zip_hint.text()
 
     out_dir2 = tmp_path / "out" / "my_ds_v2"
     tab.output_ds_picker.setText(str(out_dir2))
-    assert "my_ds_v2.zip" in tab.colab_zip_hint.text()
+    assert "my_ds_v2_colab_sync" in tab.colab_zip_hint.text()
 
     tab._on_build()
     _wait_idle(qt_app, tab)
 
-    expected_zip = out_dir2.parent / "my_ds_v2.zip"
+    expected_sync = out_dir2.parent / "my_ds_v2_colab_sync"
+    assert (expected_sync / "labels_and_splits.zip").is_file()
+    assert (expected_sync / "image_packs" / "pack_0001.zip").is_file()
+    assert "Colab 增量同步已更新" in tab.log_box.toPlainText()
+    assert "本次仅需上传以下" in tab.log_box.toPlainText()
+    assert "Colab 增量同步包已生成" in tab.summary_label.text()
+
+    # 2) 切换为完整单压缩包模式并验证预览与构建
+    full_idx = tab.colab_mode_combo.findData(ColabPackageMode.FULL_ZIP)
+    assert full_idx >= 0
+    tab.colab_mode_combo.setCurrentIndex(full_idx)
+    assert "my_ds_v2.zip" in tab.colab_zip_hint.text()
+
+    out_dir3 = tmp_path / "out" / "my_ds_full"
+    tab.output_ds_picker.setText(str(out_dir3))
+    tab._on_build()
+    _wait_idle(qt_app, tab)
+
+    expected_zip = out_dir3.parent / "my_ds_full.zip"
     assert expected_zip.is_file()
     assert "Colab 压缩包已生成" in tab.log_box.toPlainText()
     assert str(expected_zip.resolve()) in tab.log_box.toPlainText()
-    assert "Colab 压缩包已生成" in tab.summary_label.text()
 
     tab.pack_colab_zip_chk.setChecked(False)
+    assert not tab.colab_mode_combo.isEnabled()
+    assert not tab.colab_jpg_chk.isEnabled()
     assert tab.colab_zip_hint.isHidden()

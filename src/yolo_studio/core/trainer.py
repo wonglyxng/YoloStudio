@@ -64,6 +64,7 @@ TRAIN_PRESET_ITEMS: list[tuple[str, str]] = [
     ("default", "通用自然场景 (Ultralytics 默认)"),
     ("game_ui", "游戏画面 / UI 弱增强 (去畸变 + AdamW)"),
     ("small_sample_finetune", "小样本 / 小目标平稳微调 (AdamW + 余弦退火)"),
+    ("best_pt_incremental", "已有权重热启动微调 (低LR0 + 温和增强，适合加样本)"),
 ]
 
 # 各训练场景预设对应的 `TrainConfig` 超参数覆盖表；未列出的字段（如路径、设备、轮数、批大小）保持用户当前设置
@@ -136,6 +137,29 @@ TRAIN_HYP_PRESETS: dict[str, dict[str, object]] = {
         "hsv_h": 0.01,
         "hsv_s": 0.3,
         "hsv_v": 0.25,
+    },
+    "best_pt_incremental": {
+        "optimizer": "AdamW",
+        "lr0": 0.0003,
+        "lrf": 0.05,
+        "warmup_epochs": 2.0,
+        "nbs": 16,
+        "cos_lr": True,
+        "mosaic": 0.3,
+        "close_mosaic": 10,
+        "mixup": 0.0,
+        "cutmix": 0.0,
+        "copy_paste": 0.0,
+        "degrees": 0.0,
+        "translate": 0.05,
+        "scale": 0.2,
+        "shear": 0.0,
+        "perspective": 0.0,
+        "flipud": 0.0,
+        "fliplr": 0.5,
+        "hsv_h": 0.01,
+        "hsv_s": 0.2,
+        "hsv_v": 0.2,
     },
 }
 
@@ -405,9 +429,9 @@ def apply_hyp_preset(config: TrainConfig, preset_name: str) -> TrainConfig:
     """按预设名称原地更新 `config` 中的优化器与数据增强超参数并返回 `config`。
 
     调用约束与失败行为：
-        `preset_name` 须属于 `TRAIN_HYP_PRESETS`（`"default"`、`"game_ui"`、`"small_sample_finetune"`），
-        否则抛出 `ValueError`。仅覆盖预设字典中声明的优化与增强字段，不改动 `data_yaml`、`model_name`、
-        `epochs`、`imgsz`、`batch`、`device` 与保存目录等工程路径配置。
+        `preset_name` 须属于 `TRAIN_HYP_PRESETS`（`"default"`、`"game_ui"`、`"small_sample_finetune"`、
+        `"best_pt_incremental"`），否则抛出 `ValueError`。仅覆盖预设字典中声明的优化与增强字段，不改动
+        `data_yaml`、`model_name`、`epochs`、`imgsz`、`batch`、`device` 与保存目录等工程路径配置。
     """
     if preset_name not in TRAIN_HYP_PRESETS:
         valid = ", ".join(TRAIN_HYP_PRESETS.keys())

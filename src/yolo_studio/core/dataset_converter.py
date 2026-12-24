@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import random
@@ -30,6 +32,9 @@ import yaml
 from PIL import Image
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+# 打包 Colab 归档并开启高质量 JPEG 瘦身时，仅转换下列无损大体积格式，已有有损压缩图保持原样避免二次劣化
+COLAB_LOSSLESS_TO_JPEG_EXTENSIONS = frozenset({".png", ".bmp", ".tif", ".tiff"})
+COLAB_SYNC_MANIFEST_SCHEMA = "yolostudio.colab_sync.v1"
 SPLIT_NAMES = ("train", "val", "test")
 # 工作台软剔除图片使用的默认隔离目录名；递归扫描全链路默认自动忽略该目录及其子树
 DISCARDED_SUBDIR_NAME = "_discarded"
@@ -41,6 +46,14 @@ class AnnotationFormat(str, Enum):
     AUTO = "auto"
     XANYLABELING_JSON = "json"
     YOLO_TXT = "txt"
+
+
+class ColabPackageMode(str, Enum):
+    """生成 YOLO26 数据集时附带产出 Google Colab 同步包的模式枚举。"""
+
+    NONE = "none"
+    FULL_ZIP = "full"
+    INCREMENTAL = "incremental"
 
 
 @dataclass
@@ -112,10 +125,18 @@ class DatasetBuildConfig:
         `recursive`：是否递归扫描 `images_dir` 子目录（适配 LLM 智能标注分流后的多子目录）。
         `exclude_subdirs`：仅在 `recursive=True` 时生效，相对 `images_dir` 路径中任一层目录名
             命中该集合的图片会被排除（例如排除尚未人工复核的 `need_review`）。
-        `pack_colab_zip`：为 `True` 时，在数据集生成完成后额外将其打包为适配 Google Colab 训练的
-            Zip64 归档（`ZIP_STORED` 仅归档不二次压缩、统一 POSIX 路径并跳过 `*.cache`）。
-        `colab_zip_path`：自定义 Colab 压缩包输出路径；仅在 `pack_colab_zip=True` 时生效，
-            留空时默认写出至 `output_dir.parent / f"{output_dir.name}.zip"`。不得位于 `output_dir` 内部。
+        `pack_colab_zip`：向后兼容开关；当 `colab_package_mode=NONE` 且此项为 `True` 时，
+            等价于 `colab_package_mode=ColabPackageMode.FULL_ZIP`。
+        `colab_package_mode`：Colab 打包模式：`NONE` 不打包、`FULL_ZIP` 输出单个完整 Zip64 归档、
+            `INCREMENTAL` 输出增量同步目录（按图片内容哈希去重，仅将新增图片打入新的 `pack_XXXX.zip`，
+            并刷新极小的 `labels_and_splits.zip`）。
+        `colab_zip_path`：完整单包模式（`FULL_ZIP`）自定义 `.zip` 输出路径；留空时默认写出至
+            `output_dir.parent / f"{output_dir.name}.zip"`，不得位于 `output_dir` 内部。
+        `colab_sync_dir`：增量同步模式（`INCREMENTAL`）自定义输出目录；留空时默认写出至
+            `output_dir.parent / f"{output_dir.name}_colab_sync"`，不得与 `output_dir` 互相包含。
+        `colab_jpeg_quality`：Colab 打包时的可选瘦身 JPEG 质量：`0` 表示保持原始图片格式不变；
+            `1..100`（推荐 `95`）表示仅在写入 Colab 压缩包时将 `.png`/`.bmp`/`.tif`/`.tiff` 转为
+            高质量 RGB JPEG（不改动本地原图与本地数据集目录）。
     """
 
     images_dir: Path
@@ -133,6 +154,26 @@ class DatasetBuildConfig:
     exclude_subdirs: tuple[str, ...] = ()
     pack_colab_zip: bool = False
     colab_zip_path: Path | None = None
+    colab_package_mode: ColabPackageMode = ColabPackageMode.NONE
+    colab_sync_dir: Path | None = None
+    colab_jpeg_quality: int = 0
+
+
+@dataclass
+class ColabSyncPackageSummary:
+    """Google Colab 增量同步打包完成后的产物路径、增量统计与本次待上传文件清单。"""
+
+    sync_dir: Path
+    labels_zip_path: Path
+    labels_zip_size_bytes: int
+    new_image_pack_path: Path | None
+    new_image_pack_size_bytes: int
+    new_images_count: int
+    reused_images_count: int
+    total_image_packs: int
+    jpeg_converted_count: int
+    manifest_path: Path
+    files_to_upload: list[tuple[Path, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -144,8 +185,11 @@ class DatasetBuildResult:
         `split_class_counts`：实际写入各划分的标注框数，键为 `train` / `val` / `test`，
             值为“类别名称 → 框数”；三个划分键始终存在，某类别在该划分中没有框时不出现在内层字典中。
             用于检查验证集是否缺失某些类别。
-        `colab_zip_path` / `colab_zip_size_bytes`：启用 `pack_colab_zip=True` 时生成的 Colab 压缩包路径
-            与字节大小；未启用时分别为 `None` 与 `0`。
+        `colab_package_mode`：实际执行的 Colab 打包模式（`"none"` / `"full"` / `"incremental"`）。
+        `colab_zip_path` / `colab_zip_size_bytes`：完整单包模式生成的 `.zip` 路径与字节大小；
+            非完整单包模式时分别为 `None` 与 `0`。
+        `colab_jpeg_converted_count`：打包至 Colab 时转换为高质量 JPEG 的图片张数。
+        `colab_sync_summary`：增量同步模式生成的详细产物与本次待上传清单；非增量模式时为 `None`。
     """
 
     output_dir: Path
@@ -159,8 +203,11 @@ class DatasetBuildResult:
     class_counts: dict[str, int]
     warnings: list[str] = field(default_factory=list)
     split_class_counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    colab_package_mode: str = "none"
     colab_zip_path: Path | None = None
     colab_zip_size_bytes: int = 0
+    colab_jpeg_converted_count: int = 0
+    colab_sync_summary: ColabSyncPackageSummary | None = None
 
 
 def find_images(
@@ -717,14 +764,30 @@ def existing_split_dirs(output_dir: Path) -> list[Path]:
 
 
 def default_colab_zip_path(output_dir: Path) -> Path:
-    """返回数据集输出目录对应的默认 Colab 压缩包路径（位于同级父目录，名为 `<目录名>.zip`）。"""
+    """返回数据集输出目录对应的默认 Colab 完整压缩包路径（位于同级父目录，名为 `<目录名>.zip`）。"""
     resolved = output_dir.resolve()
     name = resolved.name or "yolo_dataset"
     return resolved.parent / f"{name}.zip"
 
 
+def default_colab_sync_dir(output_dir: Path) -> Path:
+    """返回数据集输出目录对应的默认 Colab 增量同步目录（位于同级父目录，名为 `<目录名>_colab_sync`）。"""
+    resolved = output_dir.resolve()
+    name = resolved.name or "yolo_dataset"
+    return resolved.parent / f"{name}_colab_sync"
+
+
+def _validate_colab_jpeg_quality(jpeg_quality: int) -> int:
+    """校验 Colab 打包 JPEG 质量参数：`0` 表示不转换，`1..100` 表示转换目标质量。"""
+    if isinstance(jpeg_quality, bool) or not isinstance(jpeg_quality, int):
+        raise ValueError(f"colab_jpeg_quality 必须为整数（0 或 1..100），当前值: {jpeg_quality!r}")
+    if jpeg_quality != 0 and not (1 <= jpeg_quality <= 100):
+        raise ValueError(f"colab_jpeg_quality 必须为 0（保留原图）或 1..100，当前值: {jpeg_quality}")
+    return jpeg_quality
+
+
 def _resolve_colab_zip_target(output_dir: Path, zip_path: Path | None) -> Path:
-    """解析并校验 Colab 压缩包目标路径，禁止写入数据集目录内部或覆盖已有目录。"""
+    """解析并校验 Colab 完整压缩包目标路径，禁止写入数据集目录内部或覆盖已有目录。"""
     out_resolved = output_dir.resolve()
     target = zip_path.resolve() if zip_path is not None else default_colab_zip_path(out_resolved)
     if _is_within(target, out_resolved):
@@ -736,20 +799,61 @@ def _resolve_colab_zip_target(output_dir: Path, zip_path: Path | None) -> Path:
     return target
 
 
-def pack_colab_dataset_zip(dataset_dir: Path, zip_path: Path | None = None) -> tuple[Path, int]:
-    """将标准 YOLO26 数据集目录打包为适配 Google Colab 训练的 Zip64 归档。
+def _resolve_colab_sync_target(output_dir: Path, sync_dir: Path | None) -> Path:
+    """解析并校验 Colab 增量同步目录，禁止与数据集输出目录互相包含或指向已有普通文件。"""
+    out_resolved = output_dir.resolve()
+    target = sync_dir.resolve() if sync_dir is not None else default_colab_sync_dir(out_resolved)
+    if _is_within(target, out_resolved) or _is_within(out_resolved, target):
+        raise ValueError(
+            f"Colab 增量同步目录不能与数据集输出目录相同或互相包含: {target}"
+        )
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"Colab 增量同步路径已存在且不是目录: {target}")
+    return target
 
-    打包范围与格式：
-        仅收录 `data.yaml`、`classes.txt`（若存在）及 `images/{train,val,test}`、
-        `labels/{train,val,test}` 中的普通文件，自动跳过 `*.cache` 与目录内无关文件。
-        归档使用 `ZIP_STORED`（不二次压缩已压缩图片，大幅提升打包与云端解压速度）并开启 `allowZip64=True`，
-        内部路径统一带顶层 `<dataset_dir.name>/` 前缀及 POSIX `/` 分隔符，与
-        `notebooks/colab_yolo26_train.ipynb` 的自动定位规则直接匹配。
 
-    原子性与失败后行为：
-        先写入同目录临时 `.tmp` 文件，全部写入并关闭成功后再原子替换目标 `.zip`；
-        途中失败时删除临时文件且不破坏已有旧压缩包。返回 `(zip_path, size_bytes)`。
+def _resolve_effective_colab_mode(config: DatasetBuildConfig) -> ColabPackageMode:
+    """归一化解析 `DatasetBuildConfig` 中实际生效的 Colab 打包模式（向后兼容 `pack_colab_zip`）。"""
+    mode = config.colab_package_mode
+    if not isinstance(mode, ColabPackageMode):
+        mode = ColabPackageMode(str(mode).strip().lower())
+    if mode == ColabPackageMode.NONE and config.pack_colab_zip:
+        return ColabPackageMode.FULL_ZIP
+    return mode
+
+
+def _encode_image_for_colab(image_path: Path, jpeg_quality: int) -> tuple[bytes | None, str, bool]:
+    """按 `jpeg_quality` 决定是否将单张图片编码为高质量 RGB JPEG 字节流。
+
+    返回 `(encoded_bytes_or_none, target_ext, was_converted)`：
+        当无需转换时返回 `(None, 原小写扩展名, False)`，调用方可直接零拷贝写入磁盘原文件；
+        当开启瘦身且原图属于无损格式（`.png`/`.bmp`/`.tif`/`.tiff`）时返回 JPEG 字节与 `".jpg"`。
+        采用 `subsampling=0`（4:4:4 无色度下采样）以最大限度保留小目标与 UI 色彩锐度。
     """
+    ext = image_path.suffix.lower()
+    if jpeg_quality <= 0 or ext not in COLAB_LOSSLESS_TO_JPEG_EXTENSIONS:
+        return None, ext, False
+    buf = io.BytesIO()
+    with Image.open(image_path) as img:
+        rgb = img.convert("RGB")
+        rgb.save(buf, format="JPEG", quality=jpeg_quality, subsampling=0)
+    return buf.getvalue(), ".jpg", True
+
+
+def _sha256_file(path: Path) -> str:
+    """计算单个文件的 SHA-256 十六进制摘要。"""
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _pack_colab_full_zip_with_stats(
+    dataset_dir: Path,
+    zip_path: Path | None = None,
+    *,
+    jpeg_quality: int = 0,
+) -> tuple[Path, int, int]:
+    """将标准 YOLO26 数据集打包为单个 Zip64 归档，返回 `(zip_path, size_bytes, jpeg_converted_count)`。"""
+    jpeg_quality = _validate_colab_jpeg_quality(jpeg_quality)
     ds_root = dataset_dir.resolve()
     if not ds_root.is_dir():
         raise FileNotFoundError(f"数据集目录不存在，无法打包 Colab 压缩包: {ds_root}")
@@ -760,20 +864,26 @@ def pack_colab_dataset_zip(dataset_dir: Path, zip_path: Path | None = None) -> t
     target_zip.parent.mkdir(parents=True, exist_ok=True)
 
     root_prefix = ds_root.name or "yolo_dataset"
-    files_to_pack: list[Path] = []
-    for meta_name in ("data.yaml", "classes.txt"):
-        meta_path = ds_root / meta_name
-        if meta_path.is_file():
-            files_to_pack.append(meta_path)
-    for kind in ("images", "labels"):
-        for split in SPLIT_NAMES:
-            split_dir = ds_root / kind / split
-            if not split_dir.is_dir():
-                continue
-            for item in sorted(split_dir.rglob("*")):
-                if item.is_file() and item.suffix.lower() != ".cache":
-                    files_to_pack.append(item)
+    meta_files = [
+        ds_root / meta_name
+        for meta_name in ("data.yaml", "classes.txt")
+        if (ds_root / meta_name).is_file()
+    ]
+    image_files: list[Path] = []
+    label_files: list[Path] = []
+    for split in SPLIT_NAMES:
+        img_dir = ds_root / "images" / split
+        if img_dir.is_dir():
+            image_files.extend(
+                item for item in sorted(img_dir.rglob("*")) if item.is_file() and item.suffix.lower() != ".cache"
+            )
+        lbl_dir = ds_root / "labels" / split
+        if lbl_dir.is_dir():
+            label_files.extend(
+                item for item in sorted(lbl_dir.rglob("*")) if item.is_file() and item.suffix.lower() != ".cache"
+            )
 
+    converted_count = 0
     tmp_zip = target_zip.with_name(f"{target_zip.name}.tmp")
     try:
         with zipfile.ZipFile(
@@ -782,15 +892,331 @@ def pack_colab_dataset_zip(dataset_dir: Path, zip_path: Path | None = None) -> t
             compression=zipfile.ZIP_STORED,
             allowZip64=True,
         ) as zf:
-            for file_path in files_to_pack:
+            for file_path in meta_files:
                 arcname = (Path(root_prefix) / file_path.relative_to(ds_root)).as_posix()
                 zf.write(file_path, arcname=arcname)
+            for file_path in label_files:
+                arcname = (Path(root_prefix) / file_path.relative_to(ds_root)).as_posix()
+                zf.write(file_path, arcname=arcname)
+            for file_path in image_files:
+                rel_path = file_path.relative_to(ds_root)
+                encoded, target_ext, converted = _encode_image_for_colab(file_path, jpeg_quality)
+                if converted and encoded is not None:
+                    converted_count += 1
+                    arcname = (Path(root_prefix) / rel_path.with_suffix(target_ext)).as_posix()
+                    zf.writestr(arcname, encoded)
+                else:
+                    arcname = (Path(root_prefix) / rel_path).as_posix()
+                    zf.write(file_path, arcname=arcname)
         os.replace(tmp_zip, target_zip)
     except Exception:
         tmp_zip.unlink(missing_ok=True)
         raise
 
-    return target_zip, target_zip.stat().st_size
+    return target_zip, target_zip.stat().st_size, converted_count
+
+
+def pack_colab_dataset_zip(
+    dataset_dir: Path,
+    zip_path: Path | None = None,
+    *,
+    jpeg_quality: int = 0,
+) -> tuple[Path, int]:
+    """将标准 YOLO26 数据集目录打包为适配 Google Colab 训练的完整 Zip64 归档。
+
+    打包范围与格式：
+        仅收录 `data.yaml`、`classes.txt`（若存在）及 `images/{train,val,test}`、
+        `labels/{train,val,test}` 中的普通文件，自动跳过 `*.cache` 与目录内无关文件。
+        归档使用 `ZIP_STORED`（不二次压缩已压缩图片，大幅提升打包与云端解压速度）并开启 `allowZip64=True`，
+        内部路径统一带顶层 `<dataset_dir.name>/` 前缀及 POSIX `/` 分隔符，与
+        `notebooks/colab_yolo26_train.ipynb` 的自动定位规则直接匹配。
+        `jpeg_quality` 为 `1..100` 时仅在写入压缩包时将 `.png`/`.bmp`/`.tif`/`.tiff` 转为高质量 RGB JPEG，
+        绝不修改本地原始图片文件。
+
+    原子性与失败后行为：
+        先写入同目录临时 `.tmp` 文件，全部写入并关闭成功后再原子替换目标 `.zip`；
+        途中失败时删除临时文件且不破坏已有旧压缩包。返回 `(zip_path, size_bytes)`。
+    """
+    target_zip, size_bytes, _ = _pack_colab_full_zip_with_stats(
+        dataset_dir, zip_path, jpeg_quality=jpeg_quality
+    )
+    return target_zip, size_bytes
+
+
+def _load_colab_sync_manifest(manifest_path: Path, image_packs_dir: Path) -> dict[str, object]:
+    """读取本地 Colab 增量同步账本并自动剔除磁盘上已缺失的失效图片包条目。"""
+    default_state: dict[str, object] = {
+        "schema": COLAB_SYNC_MANIFEST_SCHEMA,
+        "next_pack_index": 1,
+        "packs": [],
+        "assets": {},
+    }
+    if not manifest_path.is_file():
+        return default_state
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return default_state
+    if not isinstance(raw, dict):
+        return default_state
+
+    existing_packs = {
+        p.name for p in image_packs_dir.glob("pack_*.zip") if p.is_file()
+    } if image_packs_dir.is_dir() else set()
+
+    raw_packs = raw.get("packs")
+    valid_packs: list[dict[str, object]] = []
+    if isinstance(raw_packs, list):
+        for entry in raw_packs:
+            if isinstance(entry, dict) and str(entry.get("name", "")) in existing_packs:
+                valid_packs.append(entry)
+
+    raw_assets = raw.get("assets")
+    valid_assets: dict[str, dict[str, str]] = {}
+    if isinstance(raw_assets, dict):
+        for asset_key, meta in raw_assets.items():
+            if not isinstance(asset_key, str) or not isinstance(meta, dict):
+                continue
+            pack_name = str(meta.get("pack", ""))
+            filename = str(meta.get("filename", ""))
+            if pack_name in existing_packs and filename:
+                valid_assets[asset_key] = {
+                    "filename": filename,
+                    "pack": pack_name,
+                    "sha256": str(meta.get("sha256", "")),
+                }
+
+    max_existing_idx = 0
+    for pack_name in existing_packs:
+        stem = Path(pack_name).stem
+        suffix = stem.removeprefix("pack_")
+        if suffix.isdigit():
+            max_existing_idx = max(max_existing_idx, int(suffix))
+    recorded_next = int(raw.get("next_pack_index", 1) or 1)
+    next_idx = max(recorded_next, max_existing_idx + 1, 1)
+
+    return {
+        "schema": COLAB_SYNC_MANIFEST_SCHEMA,
+        "next_pack_index": next_idx,
+        "packs": valid_packs,
+        "assets": valid_assets,
+    }
+
+
+def pack_colab_incremental_sync(
+    dataset_dir: Path,
+    sync_dir: Path | None = None,
+    *,
+    jpeg_quality: int = 0,
+) -> ColabSyncPackageSummary:
+    """按图片内容哈希构建 Google Colab 增量同步目录，避免每次新增少量样本都重传全量图片。
+
+    输出目录结构：
+        - `image_packs/pack_XXXX.zip`：仅增不改的图片分包（Zip64 `ZIP_STORED`），包内路径为 `images/<asset_file>`；
+          已记录在 `sync_manifest.json` 且对应分包仍存在于磁盘的老图不会重复打包。
+        - `labels_and_splits.zip`：每次构建原子刷新的极小文本归档（`ZIP_DEFLATED`），包含
+          `data.yaml`、`classes.txt`、`train.txt`、`val.txt`（及可选 `test.txt`，每行 `./images/<asset_file>`）
+          与全部 `labels/<asset_stem>.txt`。
+        - `sync_manifest.json`：本地增量同步账本（记录已打包资产与分包列表，无需上传至 Drive）。
+
+    碰撞与瘦身隔离：
+        不同 JPEG 质量或原图格式拥有独立资产键与文件名后缀，切换瘦身开关不会与旧包冲突；
+        同一次构建中若存在两张像素完全相同但标注文本不同的样本，自动为后者派生独立资产后缀避免标签互相覆盖。
+    """
+    jpeg_quality = _validate_colab_jpeg_quality(jpeg_quality)
+    ds_root = dataset_dir.resolve()
+    if not ds_root.is_dir():
+        raise FileNotFoundError(f"数据集目录不存在，无法执行 Colab 增量打包: {ds_root}")
+    data_yaml_path = ds_root / "data.yaml"
+    if not data_yaml_path.is_file():
+        raise FileNotFoundError(f"数据集目录缺少 data.yaml，无法执行 Colab 增量打包: {ds_root}")
+
+    raw_yaml = yaml.safe_load(data_yaml_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_yaml, dict):
+        raise ValueError(f"data.yaml 内容格式异常: {data_yaml_path}")
+
+    target_sync = _resolve_colab_sync_target(ds_root, sync_dir)
+    image_packs_dir = target_sync / "image_packs"
+    image_packs_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = target_sync / "sync_manifest.json"
+
+    state = _load_colab_sync_manifest(manifest_path, image_packs_dir)
+    assets_map: dict[str, dict[str, str]] = state["assets"]  # type: ignore[assignment]
+    packs_list: list[dict[str, object]] = state["packs"]  # type: ignore[assignment]
+    next_pack_index = int(state["next_pack_index"])  # type: ignore[arg-type]
+
+    split_lines: dict[str, list[str]] = {s: [] for s in SPLIT_NAMES}
+    labels_payload: dict[str, str] = {}
+    new_pack_entries: list[tuple[str, str, Path, str]] = []  # (asset_key, asset_filename, src_path, full_sha256)
+    seen_new_keys: set[str] = set()
+    reused_keys_this_run: set[str] = set()
+
+    for split in SPLIT_NAMES:
+        img_dir = ds_root / "images" / split
+        lbl_dir = ds_root / "labels" / split
+        if not img_dir.is_dir():
+            continue
+        split_images = sorted(
+            p for p in img_dir.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+        )
+        for img_path in split_images:
+            lbl_path = lbl_dir / f"{img_path.stem}.txt"
+            label_text = lbl_path.read_text(encoding="utf-8") if lbl_path.is_file() else ""
+
+            full_sha = _sha256_file(img_path)
+            short_sha = full_sha[:16]
+            src_ext = img_path.suffix.lower()
+            will_convert = jpeg_quality > 0 and src_ext in COLAB_LOSSLESS_TO_JPEG_EXTENSIONS
+            target_ext = ".jpg" if will_convert else src_ext
+            base_stem = f"{short_sha}_q{jpeg_quality}" if will_convert else short_sha
+            base_key = f"{short_sha}:{target_ext}:q{jpeg_quality}" if will_convert else f"{short_sha}:{src_ext}:orig"
+
+            # 若同一次构建中出现两张像素完全相同但标注文本不同的样本，为后者派生独立后缀避免标签覆盖
+            collision_idx = 0
+            while True:
+                suffix = f"_c{collision_idx}" if collision_idx else ""
+                asset_stem = f"{base_stem}{suffix}"
+                asset_key = f"{base_key}{suffix}"
+                label_arc = f"labels/{asset_stem}.txt"
+                if label_arc not in labels_payload or labels_payload[label_arc] == label_text:
+                    break
+                collision_idx += 1
+
+            asset_filename = f"{asset_stem}{target_ext}"
+            split_lines[split].append(f"./images/{asset_filename}")
+            labels_payload[label_arc] = label_text
+
+            if asset_key in assets_map:
+                reused_keys_this_run.add(asset_key)
+            elif asset_key not in seen_new_keys:
+                seen_new_keys.add(asset_key)
+                new_pack_entries.append((asset_key, asset_filename, img_path, full_sha))
+
+    new_pack_path: Path | None = None
+    new_pack_size = 0
+    jpeg_converted_count = 0
+
+    if new_pack_entries:
+        while (image_packs_dir / f"pack_{next_pack_index:04d}.zip").exists():
+            next_pack_index += 1
+        pack_name = f"pack_{next_pack_index:04d}.zip"
+        new_pack_path = image_packs_dir / pack_name
+        tmp_pack = new_pack_path.with_name(f"{pack_name}.tmp")
+        try:
+            with zipfile.ZipFile(
+                tmp_pack,
+                mode="w",
+                compression=zipfile.ZIP_STORED,
+                allowZip64=True,
+            ) as zf:
+                for _asset_key, asset_filename, src_path, _full_sha in new_pack_entries:
+                    encoded, _target_ext, converted = _encode_image_for_colab(src_path, jpeg_quality)
+                    arcname = f"images/{asset_filename}"
+                    if converted and encoded is not None:
+                        jpeg_converted_count += 1
+                        zf.writestr(arcname, encoded)
+                    else:
+                        zf.write(src_path, arcname=arcname)
+            os.replace(tmp_pack, new_pack_path)
+        except Exception:
+            tmp_pack.unlink(missing_ok=True)
+            raise
+
+        new_pack_size = new_pack_path.stat().st_size
+        for asset_key, asset_filename, _src_path, full_sha in new_pack_entries:
+            assets_map[asset_key] = {
+                "filename": asset_filename,
+                "pack": pack_name,
+                "sha256": full_sha,
+            }
+        packs_list.append(
+            {
+                "name": pack_name,
+                "count": len(new_pack_entries),
+                "size_bytes": new_pack_size,
+                "jpeg_quality": jpeg_quality,
+            }
+        )
+        next_pack_index += 1
+
+    # 构建刷新 labels_and_splits.zip（始终原子替换）
+    has_val = bool(split_lines["val"])
+    has_test = bool(split_lines["test"])
+    sync_yaml_payload: dict[str, object] = {
+        "path": ".",
+        "train": "train.txt",
+        "val": "val.txt" if has_val else "train.txt",
+        "nc": raw_yaml.get("nc"),
+        "names": raw_yaml.get("names"),
+    }
+    if has_test:
+        sync_yaml_payload["test"] = "test.txt"
+
+    labels_zip_path = target_sync / "labels_and_splits.zip"
+    tmp_labels_zip = labels_zip_path.with_name(f"{labels_zip_path.name}.tmp")
+    try:
+        with zipfile.ZipFile(
+            tmp_labels_zip,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+            allowZip64=True,
+        ) as zf:
+            zf.writestr(
+                "data.yaml",
+                yaml.safe_dump(sync_yaml_payload, allow_unicode=True, sort_keys=False).encode("utf-8"),
+            )
+            classes_file = ds_root / "classes.txt"
+            if classes_file.is_file():
+                zf.write(classes_file, arcname="classes.txt")
+            zf.writestr("train.txt", ("\n".join(split_lines["train"]) + "\n").encode("utf-8"))
+            if has_val:
+                zf.writestr("val.txt", ("\n".join(split_lines["val"]) + "\n").encode("utf-8"))
+            if has_test:
+                zf.writestr("test.txt", ("\n".join(split_lines["test"]) + "\n").encode("utf-8"))
+            for label_arc, label_text in sorted(labels_payload.items()):
+                zf.writestr(label_arc, label_text.encode("utf-8"))
+        os.replace(tmp_labels_zip, labels_zip_path)
+    except Exception:
+        tmp_labels_zip.unlink(missing_ok=True)
+        raise
+
+    labels_zip_size = labels_zip_path.stat().st_size
+
+    state_out = {
+        "schema": COLAB_SYNC_MANIFEST_SCHEMA,
+        "next_pack_index": next_pack_index,
+        "packs": packs_list,
+        "assets": assets_map,
+    }
+    tmp_manifest = manifest_path.with_name(f"{manifest_path.name}.tmp")
+    try:
+        tmp_manifest.write_text(
+            json.dumps(state_out, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_manifest, manifest_path)
+    except Exception:
+        tmp_manifest.unlink(missing_ok=True)
+        raise
+
+    files_to_upload: list[tuple[Path, int]] = []
+    if new_pack_path is not None:
+        files_to_upload.append((new_pack_path, new_pack_size))
+    files_to_upload.append((labels_zip_path, labels_zip_size))
+
+    return ColabSyncPackageSummary(
+        sync_dir=target_sync,
+        labels_zip_path=labels_zip_path,
+        labels_zip_size_bytes=labels_zip_size,
+        new_image_pack_path=new_pack_path,
+        new_image_pack_size_bytes=new_pack_size,
+        new_images_count=len(new_pack_entries),
+        reused_images_count=len(reused_keys_this_run),
+        total_image_packs=len(packs_list),
+        jpeg_converted_count=jpeg_converted_count,
+        manifest_path=manifest_path,
+        files_to_upload=files_to_upload,
+    )
 
 
 def build_yolo_dataset(config: DatasetBuildConfig) -> DatasetBuildResult:
@@ -807,14 +1233,16 @@ def build_yolo_dataset(config: DatasetBuildConfig) -> DatasetBuildResult:
         写入前会**删除**上述六个划分子目录及 `labels/*.cache`，保证重复构建时不残留旧划分文件
         （否则同一图片可能同时出现在 train 与 val 中造成评估泄漏）；`output_dir` 中的其他文件不受影响。
         当 `config.copy_images=False` 时会移动源图片文件并在目标已存在时先覆盖删除。
-        当 `config.pack_colab_zip=True` 时，在 `data.yaml` 写出后会继续调用
-        `pack_colab_dataset_zip` 生成适配 Colab 训练的 `.zip` 归档（默认输出至
-        `output_dir.parent / f"{output_dir.name}.zip"`，可通过 `config.colab_zip_path` 自定义）。
+        当启用 Colab 打包（`config.colab_package_mode=FULL_ZIP` 或 `pack_colab_zip=True`）时，
+        在 `data.yaml` 写出后会继续调用 `_pack_colab_full_zip_with_stats` 生成完整 Zip64 归档；
+        当 `config.colab_package_mode=INCREMENTAL` 时，调用 `pack_colab_incremental_sync` 仅将新增图片
+        写入新的 `image_packs/pack_XXXX.zip` 并刷新 `labels_and_splits.zip`；
+        两种模式均支持通过 `config.colab_jpeg_quality`（`1..100`）仅在压缩包内将无损图转为高质量 JPEG。
 
     安全约束：
-        若任一源图片位于将被清理的划分子目录内、递归扫描时 `output_dir` 位于 `images_dir` 内部，
-        或启用 `pack_colab_zip` 时目标 `.zip` 位于 `output_dir` 内部/指向已有目录，
-        均在清理旧文件前抛出 `ValueError` 且不删除任何文件。
+        若任一源图片位于将被清理的划分子目录内、递归扫描时 `output_dir` 位于 `images_dir` 内部、
+        `colab_jpeg_quality` 超出合法范围，或启用 Colab 打包时目标 `.zip` / 增量同步目录与 `output_dir`
+        互相包含/类型冲突，均在清理旧文件前抛出 `ValueError` 且不删除任何文件。
     """
     summary = scan_dataset(config)
     if not summary.classes:
@@ -836,8 +1264,18 @@ def build_yolo_dataset(config: DatasetBuildConfig) -> DatasetBuildResult:
     out_dir = config.output_dir.resolve()
     split_dirs = [out_dir / kind / split for kind in ("images", "labels") for split in SPLIT_NAMES]
     _validate_output_location(config, out_dir, split_dirs, summary.samples)
+
+    colab_mode = _resolve_effective_colab_mode(config)
+    colab_jpeg_quality = _validate_colab_jpeg_quality(config.colab_jpeg_quality)
     colab_zip_target = (
-        _resolve_colab_zip_target(out_dir, config.colab_zip_path) if config.pack_colab_zip else None
+        _resolve_colab_zip_target(out_dir, config.colab_zip_path)
+        if colab_mode == ColabPackageMode.FULL_ZIP
+        else None
+    )
+    colab_sync_target = (
+        _resolve_colab_sync_target(out_dir, config.colab_sync_dir)
+        if colab_mode == ColabPackageMode.INCREMENTAL
+        else None
     )
     _clear_previous_splits(out_dir, split_dirs)
 
@@ -892,8 +1330,17 @@ def build_yolo_dataset(config: DatasetBuildConfig) -> DatasetBuildResult:
 
     colab_zip_out: Path | None = None
     colab_zip_bytes = 0
+    colab_jpeg_converted = 0
+    colab_sync_summary: ColabSyncPackageSummary | None = None
     if colab_zip_target is not None:
-        colab_zip_out, colab_zip_bytes = pack_colab_dataset_zip(out_dir, colab_zip_target)
+        colab_zip_out, colab_zip_bytes, colab_jpeg_converted = _pack_colab_full_zip_with_stats(
+            out_dir, colab_zip_target, jpeg_quality=colab_jpeg_quality
+        )
+    elif colab_sync_target is not None:
+        colab_sync_summary = pack_colab_incremental_sync(
+            out_dir, colab_sync_target, jpeg_quality=colab_jpeg_quality
+        )
+        colab_jpeg_converted = colab_sync_summary.jpeg_converted_count
 
     return DatasetBuildResult(
         output_dir=out_dir,
@@ -907,6 +1354,9 @@ def build_yolo_dataset(config: DatasetBuildConfig) -> DatasetBuildResult:
         class_counts=summary.class_counts,
         warnings=summary.warnings,
         split_class_counts=split_class_counts,
+        colab_package_mode=colab_mode.value,
         colab_zip_path=colab_zip_out,
         colab_zip_size_bytes=colab_zip_bytes,
+        colab_jpeg_converted_count=colab_jpeg_converted,
+        colab_sync_summary=colab_sync_summary,
     )

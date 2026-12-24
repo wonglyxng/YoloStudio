@@ -370,7 +370,10 @@ class TrainTab(QWidget):
             self.preset_combo.addItem(preset_label, preset_key)
         self.preset_combo.addItem("自定义 (当前手动微调)", _CUSTOM_PRESET_KEY)
         self.preset_combo.setToolTip(
-            "一键切换优化器与数据增强超参数组合：如「游戏画面 / UI 弱增强」会自动切换为 AdamW (LR0=0.001, NBS=16) 并关闭 Mosaic 与畸变增强"
+            "一键切换优化器与数据增强超参数组合：\n"
+            "• 「游戏画面 / UI 弱增强」：AdamW (LR0=0.001, NBS=16) 并关闭 Mosaic 与畸变增强；\n"
+            "• 「小样本 / 小目标平稳微调」：AdamW (LR0=0.001, 余弦退火) + 温和增强；\n"
+            "• 「已有权重热启动微调」：AdamW (低 LR0=0.0003, Warmup=2, 余弦退火) 适合基于上一轮 best.pt 加新样本短轮微调（配合自定义权重路径，不勾选断点续训，推荐 Epochs=40~60）"
         )
         compact_btn_style = "padding: 4px 8px;"
         self.import_json_btn = QPushButton("导入 JSON...")

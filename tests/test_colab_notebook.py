@@ -496,3 +496,123 @@ def test_converter_colab_zip_roundtrips_with_notebook_prepare_step(tmp_path: Pat
     assert summary["splits"]["val"]["images"] == build_res.val_count
     rewritten = yaml.safe_load(local_yaml.read_text(encoding="utf-8"))
     assert rewritten["path"] == str(local_yaml.parent.resolve())
+
+
+def test_incremental_sync_roundtrip_and_best_pt_preset_in_notebook(tmp_path: Path) -> None:
+    """端到端联调：增量同步目录（含 JPG 瘦身与二轮增量）在 Notebook 第 3 步跳过老包并校验缺图，同时验证新预设提醒。"""
+    from PIL import Image
+
+    from yolo_studio.core.dataset_converter import (
+        ColabPackageMode,
+        DatasetBuildConfig,
+        build_yolo_dataset,
+    )
+
+    raw_dir = tmp_path / "raw_inc_e2e"
+    raw_dir.mkdir(parents=True)
+    for idx in range(4):
+        img = raw_dir / f"base_{idx:02d}.png"
+        Image.new("RGB", (160, 120), color=(30 + idx * 50, 80, 160)).save(img)
+        payload = {
+            "shapes": [{"label": "player", "points": [[10, 10], [80, 70]], "shape_type": "rectangle"}],
+            "imagePath": img.name,
+            "imageWidth": 160,
+            "imageHeight": 120,
+        }
+        img.with_suffix(".json").write_text(json.dumps(payload), encoding="utf-8")
+
+    ds_out = tmp_path / "datasets" / "custom_yolo26"
+    r1 = build_yolo_dataset(
+        DatasetBuildConfig(
+            images_dir=raw_dir,
+            output_dir=ds_out,
+            train_ratio=0.75,
+            val_ratio=0.25,
+            colab_package_mode=ColabPackageMode.INCREMENTAL,
+            colab_jpeg_quality=95,
+        )
+    )
+    assert r1.colab_sync_summary is not None
+    sync_dir = r1.colab_sync_summary.sync_dir
+
+    nb = _load_notebook()
+    ns3 = _exec_defs_and_constants(_get_cell_source(nb, "yolo26-colab-step3-dataset"))
+    prepare_local_dataset = ns3["prepare_local_dataset"]
+
+    colab_ssd = tmp_path / "colab_ssd"
+    yaml1, sum1 = prepare_local_dataset(sync_dir, colab_ssd)
+    assert sum1["mode"] == "incremental"
+    assert sum1["incremental"]["newly_extracted_packs"] == ["pack_0001.zip"]
+    assert sum1["incremental"]["skipped_packs"] == []
+    assert sum1["splits"]["train"]["images"] == r1.train_count
+    assert sum1["splits"]["val"]["images"] == r1.val_count
+    assert sum1["splits"]["train"]["labels"] == r1.train_count
+    assert yaml.safe_load(yaml1.read_text(encoding="utf-8"))["path"] == str(yaml1.parent.resolve())
+
+    # 新增 2 张图重新生成增量包 -> Notebook 应跳过已解压的 pack_0001.zip，仅解压 pack_0002.zip
+    for idx in range(2):
+        img = raw_dir / f"extra_{idx:02d}.png"
+        Image.new("RGB", (160, 120), color=(220, 40 + idx * 90, 20)).save(img)
+        payload = {
+            "shapes": [{"label": "monster", "points": [[15, 15], [90, 80]], "shape_type": "rectangle"}],
+            "imagePath": img.name,
+            "imageWidth": 160,
+            "imageHeight": 120,
+        }
+        img.with_suffix(".json").write_text(json.dumps(payload), encoding="utf-8")
+
+    r2 = build_yolo_dataset(
+        DatasetBuildConfig(
+            images_dir=raw_dir,
+            output_dir=ds_out,
+            train_ratio=0.75,
+            val_ratio=0.25,
+            colab_package_mode=ColabPackageMode.INCREMENTAL,
+            colab_jpeg_quality=95,
+        )
+    )
+    assert r2.colab_sync_summary is not None
+    assert r2.colab_sync_summary.new_images_count == 2
+
+    _, sum2 = prepare_local_dataset(sync_dir, colab_ssd, force_refresh=False)
+    assert sum2["incremental"]["skipped_packs"] == ["pack_0001.zip"]
+    assert sum2["incremental"]["newly_extracted_packs"] == ["pack_0002.zip"]
+    assert sum2["splits"]["train"]["images"] + sum2["splits"]["val"]["images"] == 6
+
+    # 模拟 Drive 漏传 pack_0002.zip：在全新本地目录解压时应准确报错提示缺失图片
+    (sync_dir / "image_packs" / "pack_0002.zip").unlink()
+    with pytest.raises(FileNotFoundError, match="缺失"):
+        prepare_local_dataset(sync_dir, tmp_path / "fresh_ssd")
+
+    # 校验第 4 步使用 best_pt_incremental 预设时的低 LR0 与热启动提醒
+    ns4 = _exec_defs_and_constants(_get_cell_source(nb, "yolo26-colab-step4-config"))
+    plan = ns4["build_colab_train_plan"](
+        local_data_yaml=yaml1,
+        drive_runs_dir=tmp_path / "drive_runs",
+        model="yolo26s.pt",
+        run_name="inc_finetune",
+        exist_ok=False,
+        preset="best_pt_incremental",
+        import_mode="none",
+        pasted_json="",
+        args_yaml_path="",
+        keep_colab_hw_overrides=True,
+        epochs=50,
+        imgsz=960,
+        batch=16,
+        nbs=0,
+        patience=20,
+        workers=8,
+        cache="false",
+        amp=True,
+        save_period=10,
+        resume=False,
+        resume_checkpoint="",
+        extra_args_text="",
+        cuda_available=True,
+    )
+    assert plan["train_kwargs"]["optimizer"] == "AdamW"
+    assert plan["train_kwargs"]["lr0"] == pytest.approx(0.0003)
+    assert plan["train_kwargs"]["warmup_epochs"] == pytest.approx(2.0)
+    assert plan["train_kwargs"]["cos_lr"] is True
+    assert any("best_pt_incremental" in w for w in plan["warnings"])
